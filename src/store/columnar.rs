@@ -157,6 +157,26 @@ impl TableWriter {
     }
 }
 
+/// Build an Arrow [`RecordBatch`] in memory from typed [`Value`] rows (supports 0-row tables).
+pub fn rows_to_record_batch(columns: &[ColumnSpec], rows: &[Vec<Value>]) -> Result<RecordBatch> {
+    let fields: Vec<Field> =
+        columns.iter().map(|(name, dtype)| Field::new(name, arrow_type(*dtype), true)).collect();
+    let schema: SchemaRef = Arc::new(ArrowSchema::new(fields));
+    let mut builders: Vec<Builder> = columns.iter().map(|(_, dtype)| Builder::new(*dtype)).collect();
+    for row in rows {
+        if row.len() != columns.len() {
+            return invalid(format!("Expected {} cells per row", columns.len()));
+        }
+        for (cell, (builder, (name, dtype))) in row.iter().zip(builders.iter_mut().zip(columns)) {
+            if !builder.append(cell) {
+                return invalid(format!("Cannot write {cell:?} to {name} ({dtype:?})"));
+            }
+        }
+    }
+    let arrays: Vec<ArrayRef> = builders.iter_mut().map(Builder::finish).collect();
+    Ok(RecordBatch::try_new(schema, arrays)?)
+}
+
 /// Write `rows` (each aligned with `columns`) to a new Parquet file.
 pub fn write_rows<R: AsRef<[Value]>>(path: &Path, columns: &[ColumnSpec], rows: &[R]) -> Result<()> {
     let mut writer = TableWriter::create(path, columns)?;

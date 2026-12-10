@@ -19,11 +19,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use arrow_array::RecordBatch;
 use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::io::prepare_output;
-use crate::store::columnar::{ColumnSpec, TableWriter, read_rows};
+use crate::store::columnar::{ColumnSpec, TableWriter, read_rows, rows_to_record_batch};
 use crate::store::event::{Event, Op};
 use crate::store::schema::{Schema, Table, Value};
 use crate::store::world::World;
@@ -58,6 +59,24 @@ pub fn replay(events: &[Event], schema: &Schema, as_of: Ts) -> Vec<Rows> {
     current_rows(events, schema, as_of)
         .into_iter()
         .map(|rows| rows.into_iter().map(<[Value]>::to_vec).collect())
+        .collect()
+}
+
+/// Snapshot all visible tables at `as_of` as in-memory Arrow [`RecordBatch`]es.
+///
+/// Tables not yet launched or already dropped by `as_of` are omitted, and no event metadata or
+/// post-`as_of` writes are included.
+pub fn snapshot_batches(events: &[Event], schema: &Schema, as_of: Ts) -> Result<Vec<(String, RecordBatch)>> {
+    let replayed = replay(events, schema, as_of);
+    schema
+        .tables
+        .iter()
+        .zip(&replayed)
+        .filter(|(table, _)| table.exists_at(as_of))
+        .map(|(table, rows)| {
+            let batch = rows_to_record_batch(&snapshot_columns(table), rows)?;
+            Ok((table.name.clone(), batch))
+        })
         .collect()
 }
 
