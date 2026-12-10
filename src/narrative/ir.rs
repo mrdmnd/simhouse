@@ -397,6 +397,35 @@ pub enum WorldOp {
         #[serde(default)]
         envelope: Envelope,
     },
+    /// Shift a shared world-level macro latent factor (`macro_demand`, `price_sensitivity`,
+    /// `risk_pressure`) over `envelope`, propagating simultaneously across every table subscribed
+    /// to that macro factor (and modulating arrival rates when `macro_demand` shifts).
+    ShiftWorldFactor {
+        factor: String,
+        delta_z: f64,
+        #[serde(default)]
+        envelope: Envelope,
+    },
+    /// Cross-table causal cascade: when a row arrives in `source_table` matching `when`, with
+    /// probability `prob` schedule a follow-up row in `target_table` after `Exp(delay_days)`
+    /// wired to the same shared parent (or directly to the source row).
+    CausalTrigger {
+        source_table: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        when: Selector,
+        target_table: String,
+        #[serde(default = "half_f64", deserialize_with = "deserialize_null_half")]
+        prob: f64,
+        delay_days: f64,
+        #[serde(
+            default,
+            skip_serializing_if = "BTreeMap::is_empty",
+            deserialize_with = "deserialize_null_default"
+        )]
+        node_offsets: BTreeMap<String, f64>,
+        #[serde(default)]
+        envelope: Envelope,
+    },
 }
 
 /// Data warehouse management, ETL/ingestion, storage, or schema-evolution event.
@@ -510,6 +539,8 @@ const WORLD_OP_TYPES: &[&str] = &[
     "reversal_burst",
     "perturb_entities",
     "shift_linking",
+    "shift_world_factor",
+    "causal_trigger",
 ];
 
 const WAREHOUSE_OP_TYPES: &[&str] = &[
@@ -673,6 +704,8 @@ impl Intervention {
                 | WorldOp::ReversalBurst { table, .. }
                 | WorldOp::PerturbEntities { table, .. } => Some(table.as_str()),
                 WorldOp::ShiftLinking { child_table, .. } => Some(child_table.as_str()),
+                WorldOp::ShiftWorldFactor { .. } => None,
+                WorldOp::CausalTrigger { source_table, .. } => Some(source_table.as_str()),
             },
             Intervention::Warehouse(op) => match op {
                 WarehouseOp::IngestIncident { table, .. }

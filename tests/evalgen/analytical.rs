@@ -384,3 +384,304 @@ fn traced_solver_reports_llm_failure_as_final_event() {
     assert!(matches!(events.first(), Some(TraceEvent::Prompt { .. })));
     assert!(matches!(events.last(), Some(TraceEvent::LlmError { turn: 1, .. })), "{events:#?}");
 }
+
+#[test]
+fn ir_compiler_emits_world_ops_and_composed_multitrap_tasks() {
+    use simhouse::evalgen::{
+        DuckDbExecutor, IrTaskGenConfig, compile_ir_analytical_tasks, materialize_snapshot_sequence,
+    };
+    use simhouse::generate::{GenerateOptions, generate};
+    use simhouse::narrative::{
+        BeatKind, Envelope, IngestOp, Intervention, JoinOp, NarrativeBeat, NarrativeTimeline, Selector,
+        WarehouseOp, WorldOp,
+    };
+    use simhouse::store::schema::ColumnType;
+    use simhouse::store::world::write_world;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let base_dir = std::env::temp_dir().join(format!("simhouse_ir_world_ops_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).expect("mkdir");
+
+    let probe_opts = GenerateOptions { days: 180.0, n_tables: Some(8), ..GenerateOptions::default() };
+    let (seed, probe) = (1u64..30)
+        .find_map(|s| {
+            let p = generate(s, &probe_opts).ok()?;
+            let refs: BTreeSet<&str> = p
+                .schema
+                .tables
+                .iter()
+                .flat_map(|t| t.foreign_keys.iter().map(|f| f.references.as_str()))
+                .collect();
+            let has_leaf = p.schema.tables.iter().any(|t| {
+                !refs.contains(t.name.as_str())
+                    && !t.foreign_keys.is_empty()
+                    && !t.name.starts_with("entity_")
+                    && t.columns.iter().any(|c| {
+                        c.dtype == ColumnType::Float
+                            && !t.is_structural_or_key(&c.name)
+                            && !c.name.starts_with("noise_")
+                    })
+            });
+            has_leaf.then_some((s, p))
+        })
+        .expect("seed with leaf float event table");
+    let schema = &probe.schema;
+
+    let referenced: BTreeSet<&str> = schema
+        .tables
+        .iter()
+        .flat_map(|t| t.foreign_keys.iter().map(|f| f.references.as_str()))
+        .collect();
+    let event_tbl = schema
+        .tables
+        .iter()
+        .find(|t| {
+            !referenced.contains(t.name.as_str())
+                && !t.foreign_keys.is_empty()
+                && !t.name.starts_with("entity_")
+                && t.columns.iter().any(|c| {
+                    c.dtype == ColumnType::Float
+                        && !t.is_structural_or_key(&c.name)
+                        && !c.name.starts_with("noise_")
+                })
+        })
+        .expect("leaf event table");
+    let num_col = event_tbl
+        .columns
+        .iter()
+        .find(|c| {
+            c.dtype == ColumnType::Float
+                && !event_tbl.is_structural_or_key(&c.name)
+                && !c.name.starts_with("noise_")
+        })
+        .expect("float feature col")
+        .name
+        .clone();
+    let sentinel_col = event_tbl
+        .columns
+        .iter()
+        .find(|c| {
+            !event_tbl.is_structural_or_key(&c.name)
+                && (c.name.starts_with("amt_") || c.name.starts_with("cnt_"))
+        })
+        .map(|c| c.name.clone());
+    let fk = event_tbl
+        .foreign_keys
+        .iter()
+        .find(|f| {
+            schema
+                .tables
+                .iter()
+                .find(|p| p.name == f.references)
+                .is_some_and(|p| p.columns.iter().any(|c| c.name == "status"))
+        })
+        .unwrap_or(&event_tbl.foreign_keys[0])
+        .clone();
+    let parent_has_status = schema
+        .tables
+        .iter()
+        .find(|p| p.name == fk.references)
+        .is_some_and(|p| p.columns.iter().any(|c| c.name == "status"));
+    let parent_name = fk.references.clone();
+    let cascade_target = schema
+        .tables
+        .iter()
+        .find(|t| {
+            t.name != event_tbl.name
+                && !t.name.starts_with("entity_")
+                && (t.foreign_keys.iter().any(|f| f.references == event_tbl.name)
+                    || t.foreign_keys.iter().any(|f| f.references == parent_name))
+        })
+        .map_or_else(|| event_tbl.name.clone(), |t| t.name.clone());
+
+    let beat = |id: &str, day: f64, title: &str, interventions: Vec<Intervention>| NarrativeBeat {
+        id: id.to_owned(),
+        arc_id: String::new(),
+        day,
+        title: title.to_owned(),
+        description: title.to_owned(),
+        kind: BeatKind::Incident,
+        interventions,
+    };
+
+    let mut beats = vec![
+        // Composed warehouse traps on `event_tbl`: DuplicateRow + ScaleValue (x100) + SentinelNull.
+        beat(
+            "b_dup",
+            30.0,
+            "Duplicate ingestion",
+            vec![Intervention::Warehouse(WarehouseOp::IngestIncident {
+                table: event_tbl.name.clone(),
+                duration_days: Some(25.0),
+                op: IngestOp::DuplicateRow { rate: 0.35 },
+            })],
+        ),
+        beat(
+            "b_scale",
+            45.0,
+            "Cents scaling bug",
+            vec![Intervention::Warehouse(WarehouseOp::IngestIncident {
+                table: event_tbl.name.clone(),
+                duration_days: Some(20.0),
+                op: IngestOp::ScaleValue { column: num_col.clone(), multiplier: 100.0 },
+            })],
+        ),
+        // WorldOps: ShiftWorldFactor, ScaleRate, CausalTrigger, SpawnCohort + CohortActivity, ShiftNode.
+        beat(
+            "b_macro",
+            75.0,
+            "Macro demand boom",
+            vec![Intervention::World(WorldOp::ShiftWorldFactor {
+                factor: "macro_demand".to_owned(),
+                delta_z: 1.2,
+                envelope: Envelope::Step,
+            })],
+        ),
+        beat(
+            "b_rate",
+            90.0,
+            "Volume surge",
+            vec![Intervention::World(WorldOp::ScaleRate {
+                table: event_tbl.name.clone(),
+                multiplier: 2.5,
+                envelope: Envelope::Step,
+            })],
+        ),
+        beat(
+            "b_cascade",
+            20.0,
+            "Cross-table cascade",
+            vec![Intervention::World(WorldOp::CausalTrigger {
+                source_table: event_tbl.name.clone(),
+                when: Selector::Global,
+                target_table: cascade_target.clone(),
+                prob: 0.65,
+                delay_days: 2.0,
+                node_offsets: BTreeMap::new(),
+                envelope: Envelope::Step,
+            })],
+        ),
+        beat(
+            "b_cohort",
+            110.0,
+            "Burst cohort",
+            vec![
+                Intervention::World(WorldOp::SpawnCohort {
+                    table: parent_name.clone(),
+                    cohort_id: "burst_ring".to_owned(),
+                    count: 2,
+                    spread_days: 0.5,
+                    pin_block: None,
+                    node_offsets: BTreeMap::new(),
+                    category_overrides: BTreeMap::new(),
+                }),
+                Intervention::World(WorldOp::CohortActivity {
+                    table: event_tbl.name.clone(),
+                    source_cohort: "burst_ring".to_owned(),
+                    target_cohort: None,
+                    extra_rows_per_day: 6.0,
+                    duration_days: 15.0,
+                    node_offsets: BTreeMap::new(),
+                }),
+            ],
+        ),
+        beat(
+            "b_shift_node",
+            100.0,
+            "Feature regime shift",
+            vec![Intervention::World(WorldOp::ShiftNode {
+                table: event_tbl.name.clone(),
+                node: num_col.clone(),
+                selector: Selector::Global,
+                delta_z: 1.5,
+                envelope: Envelope::Step,
+            })],
+        ),
+    ];
+    if let Some(scol) = sentinel_col {
+        beats.push(beat(
+            "b_sentinel",
+            55.0,
+            "Sentinel null glitch",
+            vec![Intervention::Warehouse(WarehouseOp::IngestIncident {
+                table: event_tbl.name.clone(),
+                duration_days: Some(30.0),
+                op: IngestOp::SentinelNull {
+                    column: scol,
+                    sentinel_value: -999.0,
+                    prob: 0.25,
+                },
+            })],
+        ));
+    }
+    if parent_has_status {
+        beats.push(beat(
+            "b_inactive_parent",
+            60.0,
+            "Inactive parent ghost rows",
+            vec![Intervention::Warehouse(WarehouseOp::JoinIncident {
+                child_table: event_tbl.name.clone(),
+                fk_column: fk.column.clone(),
+                duration_days: Some(25.0),
+                op: JoinOp::InactiveParentActivity { rate: 0.4 },
+            })],
+        ));
+    }
+    let timeline = NarrativeTimeline { arcs: Vec::new(), beats };
+
+    let world_dir = base_dir.join("world");
+    let opts = GenerateOptions {
+        days: 180.0,
+        n_tables: Some(8),
+        narrative_timeline: Some(timeline),
+        ..GenerateOptions::default()
+    };
+    let sim = generate(seed, &opts).expect("generate world with narrative");
+    let loaded = write_world(&sim, &world_dir, true).expect("write world");
+    let mounts = materialize_snapshot_sequence(&loaded, &[loaded.end()], &world_dir, true)
+        .expect("materialize snapshot");
+
+    let sql = DuckDbExecutor::default();
+    let outcome = compile_ir_analytical_tasks(
+        &loaded,
+        &mounts,
+        &sql,
+        &IrTaskGenConfig { max_tasks: 40, ..IrTaskGenConfig::default() },
+    )
+    .expect("compile IR tasks");
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+
+    assert!(!outcome.tasks.is_empty(), "expected tasks, skipped: {:?}", outcome.skipped_reasons);
+
+    let all_iv_types: BTreeSet<&str> = outcome
+        .tasks
+        .iter()
+        .flat_map(|t| t.intervention_types.iter().map(String::as_str))
+        .collect();
+
+    // Verify composed multi-trap realism (trap_count >= 2 on tasks).
+    assert!(
+        outcome.tasks.iter().any(|t| t.trap_count >= 2),
+        "expected composed multi-trap task with trap_count >= 2, got: {:#?}",
+        outcome.tasks
+    );
+
+    // Verify WorldOps are actually compiled and verified in DuckDB!
+    let world_ops_seen: Vec<&str> = [
+        "shift_world_factor",
+        "scale_rate",
+        "causal_trigger",
+        "cohort_activity",
+        "shift_node",
+    ]
+    .into_iter()
+    .filter(|k| all_iv_types.contains(k))
+    .collect();
+    assert!(
+        world_ops_seen.len() >= 3,
+        "expected >= 3 distinct WorldOp analytical tasks, got {world_ops_seen:?}; all={all_iv_types:?}; skipped={:?}",
+        outcome.skipped_reasons
+    );
+}

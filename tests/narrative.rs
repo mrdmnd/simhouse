@@ -1273,3 +1273,113 @@ fn multitable_world_and_warehouse_join_ops_execute_cleanly() {
         "expected InactiveParentActivity to attach child rows to inactive parents"
     );
 }
+
+#[test]
+fn world_factor_and_causal_trigger_propagate_across_tables() {
+    let seed = 109;
+    let prior = WorldPrior::default();
+    let spec = calibrated_spec(seed, &prior);
+    let names = simhouse::naming::neutral_map(&spec).expect("neutral map");
+
+    // Find a valid (source_table, target_table) pair for CausalTrigger: either direct FK or shared parent.
+    let (src_idx, tgt_idx) = spec
+        .tables
+        .iter()
+        .enumerate()
+        .find_map(|(si, src)| {
+            if src.rows_per_day <= 0.0 {
+                return None;
+            }
+            spec.tables.iter().enumerate().find_map(|(ti, tgt)| {
+                if ti == si || !matches!(tgt.role, Role::Activity | Role::EventStream | Role::Bridge) {
+                    return None;
+                }
+                let direct = tgt.links.iter().any(|l| l.parent == src.name);
+                let shared = src.links.iter().any(|sl| tgt.links.iter().any(|tl| tl.parent == sl.parent));
+                (direct || shared).then_some((si, ti))
+            })
+        })
+        .expect("causal trigger pair");
+
+    let src_name = spec.tables[src_idx].name.clone();
+    let tgt_name = spec.tables[tgt_idx].name.clone();
+
+    let timeline = NarrativeTimeline {
+        arcs: vec![NarrativeArc {
+            id: "arc_macro".to_owned(),
+            title: "Macro surge & downstream cascade".to_owned(),
+            theme: "macro_cascade".to_owned(),
+            summary: "Shared macro demand lifts arrivals and triggers cross-table follow-ups.".to_owned(),
+        }],
+        beats: vec![
+            NarrativeBeat {
+                id: "b_macro".to_owned(),
+                arc_id: "arc_macro".to_owned(),
+                day: 40.0,
+                title: "Macro demand boom".to_owned(),
+                description: "Global macro_demand jumps +2.0z for 30 days.".to_owned(),
+                kind: BeatKind::Intervention,
+                interventions: vec![Intervention::World(WorldOp::ShiftWorldFactor {
+                    factor: "macro_demand".to_owned(),
+                    delta_z: 2.0,
+                    envelope: Envelope::Window { duration_days: 30.0 },
+                })],
+            },
+            NarrativeBeat {
+                id: "b_cascade".to_owned(),
+                arc_id: "arc_macro".to_owned(),
+                day: 50.0,
+                title: "Cross-table causal cascade".to_owned(),
+                description: "Arrivals in source_table trigger follow-up rows in target_table.".to_owned(),
+                kind: BeatKind::Crisis,
+                interventions: vec![Intervention::World(WorldOp::CausalTrigger {
+                    source_table: src_name,
+                    when: Selector::Global,
+                    target_table: tgt_name,
+                    prob: 0.8,
+                    delay_days: 1.0,
+                    node_offsets: BTreeMap::new(),
+                    envelope: Envelope::Window { duration_days: 30.0 },
+                })],
+            },
+        ],
+    };
+
+    let compiled =
+        simhouse::narrative::compile_timeline_from_public(&timeline, &spec, &names, 120.0).expect("compile");
+    let base_res = simulate_random_with_timeline(
+        spec.clone(),
+        seed,
+        common::start(),
+        common::day(120.0),
+        &NarrativeTimeline::default(),
+        None,
+    )
+    .expect("base");
+    let res = simulate_random_with_timeline(spec, seed, common::start(), common::day(120.0), &compiled, None)
+        .expect("simulate macro + cascade");
+    check_two_clock_invariants(&res);
+
+    let base_tgt = base_res
+        .events
+        .iter()
+        .filter(|e| {
+            e.table == tgt_idx
+                && e.op == Op::Insert
+                && (40.0..85.0).contains(&e.occurred_at.days_since(common::start()))
+        })
+        .count();
+    let shifted_tgt = res
+        .events
+        .iter()
+        .filter(|e| {
+            e.table == tgt_idx
+                && e.op == Op::Insert
+                && (40.0..85.0).contains(&e.occurred_at.days_since(common::start()))
+        })
+        .count();
+    assert!(
+        shifted_tgt > base_tgt + 5,
+        "expected macro_demand + causal_trigger to substantially increase target_table volume (base={base_tgt}, shifted={shifted_tgt})"
+    );
+}

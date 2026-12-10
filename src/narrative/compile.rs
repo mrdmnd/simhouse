@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::causal::scm::{NodeRole, SELF};
+use crate::causal::scm::{NodeRole, SELF, WORLD_FACTORS};
 use crate::naming::dictionary::{NameMap, WorldDictionary};
 use crate::warehouse::{RandomWorldSpec, Role, STATUS_COL, TableEvolutionHint, TableSpec};
 
@@ -736,6 +736,66 @@ fn compile_world_op(
                 fk_column: fk_int,
                 delta_stay_top: dt,
                 delta_stay_sub: ds,
+                envelope: envelope.clamped(),
+            })
+        }
+        WorldOp::ShiftWorldFactor { factor, delta_z, envelope } => {
+            let trimmed = factor.trim();
+            if !WORLD_FACTORS.contains(&trimmed) {
+                return Err(format!(
+                    "{ctx}: unknown world factor '{trimmed}' (expected one of: {})",
+                    WORLD_FACTORS.join(", ")
+                ));
+            }
+            if !delta_z.is_finite() || delta_z.abs() < 1e-6 {
+                return Err(format!("{ctx}: shift_world_factor requires non-zero finite delta_z"));
+            }
+            Ok(WorldOp::ShiftWorldFactor {
+                factor: trimmed.to_owned(),
+                delta_z: delta_z.clamp(-MAX_NODE_DELTA, MAX_NODE_DELTA),
+                envelope: envelope.clamped(),
+            })
+        }
+        WorldOp::CausalTrigger {
+            source_table,
+            when,
+            target_table,
+            prob,
+            delay_days,
+            node_offsets,
+            envelope,
+        } => {
+            let src_t = find_table(spec, inv, source_table, ctx)?;
+            let tgt_t = find_table(spec, inv, target_table, ctx)?;
+            if src_t.name == tgt_t.name {
+                return Err(format!("{ctx}: causal_trigger source_table and target_table must differ"));
+            }
+            if !matches!(tgt_t.role, Role::Activity | Role::EventStream | Role::Bridge) {
+                return Err(format!(
+                    "{ctx}: causal_trigger target_table '{}' has role {} (expected activity/event_stream/bridge)",
+                    tgt_t.name, tgt_t.role
+                ));
+            }
+            let direct_child = tgt_t.links.iter().any(|l| l.parent == src_t.name);
+            let shared_parent =
+                src_t.links.iter().any(|sl| tgt_t.links.iter().any(|tl| tl.parent == sl.parent));
+            if !direct_child && !shared_parent {
+                return Err(format!(
+                    "{ctx}: causal_trigger '{}' -> '{}' requires a direct FK or shared parent table",
+                    src_t.name, tgt_t.name
+                ));
+            }
+            if !delay_days.is_finite() || *delay_days <= 0.0 {
+                return Err(format!("{ctx}: causal_trigger delay_days must be positive"));
+            }
+            let sel = compile_selector(when, src_t, spec, inv, known_cohorts, ctx)?;
+            Ok(WorldOp::CausalTrigger {
+                source_table: src_t.name.clone(),
+                when: sel,
+                target_table: tgt_t.name.clone(),
+                prob: prob.clamp(0.05, 1.0),
+                delay_days: delay_days.clamp(0.05, 30.0),
+                node_offsets: compile_node_offsets(inv, tgt_t, node_offsets),
                 envelope: envelope.clamped(),
             })
         }

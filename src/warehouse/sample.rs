@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::causal::rates::{TemporalPattern, sample_pattern};
 use crate::causal::readout::{FeatureKind, Readout, sample_readout};
-use crate::causal::scm::{NodeRole, Source, TIME, sample_table_scm};
+use crate::causal::scm::{CausalEdge, NodeRole, Source, TIME, WORLD, sample_table_scm};
 use crate::error::{Result, invalid};
 use crate::rng::Rng;
 use crate::warehouse::graphs::{Edge, GraphPrior, children_of, parents_of, sample_schema_graph};
@@ -494,8 +494,37 @@ fn sample_one_table(
         );
         required_scopes.push(scope);
     }
-    let scm =
+    let mut scm =
         sample_table_scm(rng, &order, &external, &required_scopes, &prior.activations, prior.max_inputs);
+
+    // Subscribe table nodes to shared world-level macro latent factors (`WORLD` scope).
+    let first_numeric_feat = features
+        .iter()
+        .find(|f| matches!(f.kind, FeatureKind::Amount | FeatureKind::Numeric | FeatureKind::Count))
+        .map(|f| f.name.as_str());
+    for node in &mut scm.nodes {
+        match node.name.as_str() {
+            PROPENSITY => {
+                node.inputs.push(CausalEdge { source: Source::new(WORLD, "macro_demand"), weight: 0.55 });
+            }
+            HAZARD => {
+                node.inputs
+                    .push(CausalEdge { source: Source::new(WORLD, "price_sensitivity"), weight: 0.50 });
+                node.inputs.push(CausalEdge { source: Source::new(WORLD, "risk_pressure"), weight: 0.40 });
+            }
+            DRIFT | LEVEL_COL => {
+                node.inputs
+                    .push(CausalEdge { source: Source::new(WORLD, "price_sensitivity"), weight: -0.45 });
+            }
+            FAILURE => {
+                node.inputs.push(CausalEdge { source: Source::new(WORLD, "risk_pressure"), weight: 0.60 });
+            }
+            name if Some(name) == first_numeric_feat => {
+                node.inputs.push(CausalEdge { source: Source::new(WORLD, "macro_demand"), weight: 0.45 });
+            }
+            _ => {}
+        }
+    }
 
     // Compute realistic target width and fill remaining columns with independent noise columns.
     let has_display_name = matches!(role, Role::Lookup | Role::Entity);

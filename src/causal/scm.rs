@@ -25,6 +25,10 @@ use crate::rng::Rng;
 
 pub const SELF: &str = "self";
 pub const TIME: &str = "time";
+pub const WORLD: &str = "world";
+
+/// Shared world-level macro latent factors that multiple tables' SCMs can subscribe to.
+pub const WORLD_FACTORS: [&str; 3] = ["macro_demand", "price_sensitivity", "risk_pressure"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

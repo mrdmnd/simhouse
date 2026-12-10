@@ -56,6 +56,26 @@ pub(super) struct ActiveLinkShift {
     pub(super) envelope: Envelope,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ActiveWorldFactorShift {
+    pub(super) start_day: f64,
+    pub(super) factor: String,
+    pub(super) delta_z: f64,
+    pub(super) envelope: Envelope,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ActiveCausalTrigger {
+    pub(super) start_day: f64,
+    pub(super) beat_idx: usize,
+    pub(super) intervention_idx: usize,
+    pub(super) target_table: usize,
+    pub(super) when: Selector,
+    pub(super) prob: f64,
+    pub(super) delay_days: f64,
+    pub(super) envelope: Envelope,
+}
+
 /// Warehouse rule attaching arriving child rows to inactive parent entities.
 #[derive(Clone, Debug)]
 pub(super) struct InactiveParentRule {
@@ -133,6 +153,7 @@ pub(super) struct WorldTableState {
     pub(super) node_shifts: Vec<ActiveNodeShift>,
     pub(super) rate_scales: Vec<ActiveRateScale>,
     pub(super) link_shifts: Vec<ActiveLinkShift>,
+    pub(super) triggers: Vec<ActiveCausalTrigger>,
     pub(super) reversals: Vec<Windowed<ReversalRule>>,
     /// Retired/inactive entity `row_id`s on this table (for `InactiveParentActivity`).
     pub(super) inactive_entities: Vec<i64>,
@@ -157,6 +178,7 @@ pub(super) struct TableNarrative {
 pub(super) struct NarrativeState {
     pub(super) beats: Vec<NarrativeBeat>,
     pub(super) cohorts: HashMap<String, CohortRecord>,
+    pub(super) world_factor_shifts: Vec<ActiveWorldFactorShift>,
     pub(super) tables: Vec<TableNarrative>,
     pub(super) test_account_seq: HashMap<(usize, usize), usize>,
     pub(super) stats: NarrativeStats,
@@ -167,6 +189,7 @@ impl NarrativeState {
         NarrativeState {
             beats: Vec::new(),
             cohorts: HashMap::new(),
+            world_factor_shifts: Vec::new(),
             tables: vec![TableNarrative::default(); n_tables],
             test_account_seq: HashMap::new(),
             stats: NarrativeStats::default(),
@@ -257,6 +280,21 @@ impl RandomSimulator {
                             envelope: envelope.clone(),
                         });
                         rate_tables.push(t);
+                    }
+                }
+                Intervention::World(WorldOp::ShiftWorldFactor { factor, delta_z, envelope })
+                    if factor == "macro_demand" =>
+                {
+                    let mult = (0.35 * delta_z).exp().clamp(0.2, 5.0);
+                    for t in 0..self.spec.tables.len() {
+                        if self.spec.tables[t].rows_per_day > 0.0 {
+                            self.narrative.tables[t].world.rate_scales.push(ActiveRateScale {
+                                start_day: beat.day,
+                                multiplier: mult,
+                                envelope: envelope.clone(),
+                            });
+                            rate_tables.push(t);
+                        }
                     }
                 }
                 Intervention::Warehouse(WarehouseOp::LaunchTable { table, .. }) => {
@@ -795,6 +833,28 @@ impl RandomSimulator {
                     });
                 }
             }
+            WorldOp::ShiftWorldFactor { factor, delta_z, envelope } => {
+                self.narrative.world_factor_shifts.push(ActiveWorldFactorShift {
+                    start_day: beat.day,
+                    factor: factor.clone(),
+                    delta_z: *delta_z,
+                    envelope: envelope.clone(),
+                });
+            }
+            WorldOp::CausalTrigger { source_table, when, target_table, prob, delay_days, envelope, .. } => {
+                let Ok(src_t) = self.spec.table_index(source_table) else { return Ok(()) };
+                let Ok(tgt_t) = self.spec.table_index(target_table) else { return Ok(()) };
+                self.narrative.tables[src_t].world.triggers.push(ActiveCausalTrigger {
+                    start_day: beat.day,
+                    beat_idx,
+                    intervention_idx: iv_idx,
+                    target_table: tgt_t,
+                    when: when.clone(),
+                    prob: *prob,
+                    delay_days: *delay_days,
+                    envelope: envelope.clone(),
+                });
+            }
         }
         Ok(())
     }
@@ -1128,6 +1188,7 @@ impl RandomSimulator {
             node_offsets: (!node_offsets.is_empty()).then_some(&node_offsets),
             category_overrides: (!category_overrides.is_empty()).then_some(&category_overrides),
             cohort_id: Some(&cohort_id),
+            allow_triggers: true,
         };
         let lag = self.plumbing_extra_lag(t);
         if let Some(row_id) = self.insert_row_with_parents(t, pin_block, &parents, lag, &overrides)? {
@@ -1216,6 +1277,7 @@ impl RandomSimulator {
                     node_offsets: (!node_offsets.is_empty()).then_some(&node_offsets),
                     category_overrides: None,
                     cohort_id: Some(&source_cohort),
+                    allow_triggers: true,
                 };
                 if self.insert_row_with_parents(t, home, &parents, lag, &overrides)?.is_some() {
                     self.narrative.stats.burst_rows_emitted += 1;
@@ -1419,6 +1481,123 @@ impl RandomSimulator {
                 self.entity_selector_ctx(t, row_id, ek).matches(selector)
             })
             .collect()
+    }
+
+    pub(super) fn maybe_fire_causal_triggers(
+        &mut self,
+        src_t: usize,
+        src_row_id: i64,
+        days: f64,
+        src_parents: &[Option<(usize, i64)>],
+    ) -> Result<()> {
+        if self.narrative.tables[src_t].world.triggers.is_empty() {
+            return Ok(());
+        }
+        let triggers = self.narrative.tables[src_t].world.triggers.clone();
+        let Some(row_cells) = self.engine.get(src_t, src_row_id).map(<[Value]>::to_vec) else {
+            return Ok(());
+        };
+        let schema_t = self.engine.schema().tables[src_t].clone();
+        let bp = self.paths[src_t].get(&src_row_id).copied();
+        let cohorts = self.narrative.tables[src_t].world.row_cohorts.get(&src_row_id).cloned();
+        let level_z = self.layouts[src_t]
+            .level_node
+            .and_then(|li| self.entities[src_t].get(&src_row_id).map(|e| e.values[li]));
+        let now = self.engine.now();
+
+        for tr in triggers {
+            let w = tr.envelope.weight(days - tr.start_day);
+            if w <= 0.0 || !self.table_lifecycle[tr.target_table].accepts_new_rows() {
+                continue;
+            }
+            let ctx = EntitySelectorCtx {
+                bp,
+                fallback_bp: None,
+                cohorts: cohorts.as_ref(),
+                level_z,
+                row_cells: Some(&row_cells),
+                schema_t: &schema_t,
+            };
+            let matched = ctx.matches_with(&tr.when, |col_name, label| {
+                if let Ok(ci) = schema_t.index(col_name) {
+                    return row_cells.get(ci).and_then(Value::as_str) == Some(label);
+                }
+                src_parents.iter().flatten().any(|&(p, prow)| {
+                    self.engine.schema().tables[p]
+                        .index(col_name)
+                        .ok()
+                        .and_then(|ci| self.engine.get(p, prow).map(|r| r[ci].as_str() == Some(label)))
+                        .unwrap_or(false)
+                })
+            });
+            if !matched || self.narrative_rng.random() >= (tr.prob * w).min(1.0) {
+                continue;
+            }
+            let mut forced_parents: Vec<(usize, usize, i64)> = Vec::new();
+            for (li, &p) in self.layouts[tr.target_table].parents.iter().enumerate() {
+                if p == src_t {
+                    forced_parents.push((li, src_t, src_row_id));
+                } else if let Some(&(_, prow)) = src_parents.iter().flatten().find(|&&(sp, _)| sp == p) {
+                    forced_parents.push((li, p, prow));
+                }
+            }
+            if forced_parents.is_empty() {
+                continue;
+            }
+            let delay = self.narrative_rng.exponential(tr.delay_days);
+            self.engine.schedule(
+                now.plus_days(delay),
+                Action::CausalCascade {
+                    target_table: tr.target_table,
+                    forced_parents,
+                    beat_idx: tr.beat_idx,
+                    intervention_idx: tr.intervention_idx,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn on_causal_cascade(
+        &mut self,
+        target_table: usize,
+        forced_parents: Vec<(usize, usize, i64)>,
+        beat_idx: usize,
+        intervention_idx: usize,
+    ) -> Result<()> {
+        if !self.table_lifecycle[target_table].accepts_new_rows() {
+            return Ok(());
+        }
+        let Intervention::World(WorldOp::CausalTrigger { node_offsets, .. }) =
+            self.narrative.beats[beat_idx].interventions[intervention_idx].clone()
+        else {
+            return Ok(());
+        };
+        let valid_forced: Vec<(usize, usize, i64)> = forced_parents
+            .into_iter()
+            .filter(|&(_, p, prow)| self.engine.get(p, prow).is_some())
+            .collect();
+        if valid_forced.is_empty() {
+            return Ok(());
+        }
+        let home = valid_forced
+            .iter()
+            .find_map(|&(_, p, prow)| self.paths[p].get(&prow).copied())
+            .unwrap_or_else(|| self.sample_block(target_table));
+        let Some(parents) = self.pick_parents(target_table, home, &valid_forced) else {
+            return Ok(());
+        };
+        let lag = self.arrival_lag(target_table);
+        let overrides = RowOverrides {
+            node_offsets: (!node_offsets.is_empty()).then_some(&node_offsets),
+            category_overrides: None,
+            cohort_id: None,
+            allow_triggers: false,
+        };
+        if self.insert_row_with_parents(target_table, home, &parents, lag, &overrides)?.is_some() {
+            self.narrative.stats.burst_rows_emitted += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn on_narrative_correct(

@@ -3089,6 +3089,24 @@
         target: 'join topology',
       };
     }
+    if (iv.type === 'shift_world_factor') {
+      return {
+        badge: 'world_factor',
+        badgeCls: 'violet',
+        table: 'WORLD',
+        formula: `${iv.factor} (Δz ${formatSigned(iv.delta_z)})`,
+        target: 'all subscribed tables',
+      };
+    }
+    if (iv.type === 'causal_trigger') {
+      return {
+        badge: 'causal_trigger',
+        badgeCls: 'green',
+        table: `${iv.source_table || '?'} → ${iv.target_table || '?'}`,
+        formula: `${Math.round((iv.prob || 0) * 100)}% after ~${iv.delay_days}d`,
+        target: formatSelector(iv.when),
+      };
+    }
     if (iv.type === 'join_incident') {
       const op = iv.op || {};
       let formula = op.op || 'join incident';

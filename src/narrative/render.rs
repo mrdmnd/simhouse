@@ -189,6 +189,28 @@ impl WorldOp {
                     envelope: envelope.clone(),
                 }
             }
+            WorldOp::ShiftWorldFactor { factor, delta_z, envelope } => WorldOp::ShiftWorldFactor {
+                factor: factor.clone(),
+                delta_z: *delta_z,
+                envelope: envelope.clone(),
+            },
+            WorldOp::CausalTrigger {
+                source_table,
+                when,
+                target_table,
+                prob,
+                delay_days,
+                node_offsets,
+                envelope,
+            } => WorldOp::CausalTrigger {
+                source_table: tbl(source_table),
+                when: when.to_public(source_table, spec, names),
+                target_table: tbl(target_table),
+                prob: *prob,
+                delay_days: *delay_days,
+                node_offsets: offsets(target_table, node_offsets),
+                envelope: envelope.clone(),
+            },
         }
     }
 }

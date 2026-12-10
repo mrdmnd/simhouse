@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::causal::rates::TemporalPattern;
 use crate::causal::readout::{FeatureKind, Readout};
-use crate::causal::scm::{NodeRole, SELF, Source, TIME, TableScm};
+use crate::causal::scm::{NodeRole, SELF, Source, TIME, TableScm, WORLD, WORLD_FACTORS};
 use crate::error::{Result, invalid};
 use crate::rng::Rng;
 use crate::store::schema::{Column, ColumnType, ForeignKey, Schema, Table, Value};
@@ -790,6 +790,10 @@ impl RandomWorldSpec {
             for (k, pattern) in table.time_patterns.iter().enumerate() {
                 let key = Source::new(TIME, format!("t{k}")).key();
                 external.insert(key, days.iter().map(|d| pattern.value(*d)).collect());
+            }
+            for &factor in &WORLD_FACTORS {
+                let key = Source::new(WORLD, factor).key();
+                external.insert(key, vec![0.0; n]);
             }
             for link in &table.links {
                 if link.self_ref {

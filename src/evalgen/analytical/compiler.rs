@@ -12,7 +12,8 @@ use super::{AnalyticalTaskProposal, ColumnRoleSpec, OutputContract, TaskStyle};
 use crate::error::{Error, Result};
 use crate::evalgen::harness::{SnapshotMount, SqlExecutor};
 use crate::narrative::{
-    IngestOp, Intervention, JoinOp, LifecycleOp, NarrativeBeat, NarrativeTimeline, WarehouseOp, WorldOp,
+    IngestOp, Intervention, JoinOp, LifecycleOp, NarrativeBeat, NarrativeTimeline, Selector, WarehouseOp,
+    WorldOp,
 };
 use crate::store::schema::{Column, ColumnType, Table};
 use crate::store::world::World;
@@ -357,6 +358,211 @@ struct MigrationInfo {
     to_table: String,
 }
 
+#[derive(Clone, Debug)]
+struct SentinelInfo {
+    beat_id: String,
+    col: String,
+    sentinel_value: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CatRenameInfo {
+    beat_id: String,
+    col: String,
+    old_label: String,
+    new_label: String,
+}
+
+#[derive(Clone, Debug)]
+struct TestLeakInfo {
+    beat_id: String,
+    col: String,
+    prefix: String,
+}
+
+#[derive(Clone, Debug)]
+struct InactiveParentFkInfo {
+    beat_id: String,
+    fk_col: String,
+    parent_table: String,
+    parent_pk: String,
+}
+
+/// Per-table index of all fired warehouse management traps for multi-trap composition.
+#[derive(Clone, Debug, Default)]
+struct TableTraps {
+    scales: Vec<ScaleIncidentInfo>,
+    sentinels: Vec<SentinelInfo>,
+    cat_renames: Vec<CatRenameInfo>,
+    dup_beat_id: Option<String>,
+    test_leaks: Vec<TestLeakInfo>,
+    inactive_parent_fks: Vec<InactiveParentFkInfo>,
+    migration: Option<MigrationInfo>,
+}
+
+impl TableTraps {
+    fn distinct_trap_count(&self) -> usize {
+        usize::from(!self.scales.is_empty())
+            + usize::from(!self.sentinels.is_empty())
+            + usize::from(!self.cat_renames.is_empty())
+            + usize::from(self.dup_beat_id.is_some())
+            + usize::from(!self.test_leaks.is_empty())
+            + usize::from(!self.inactive_parent_fks.is_empty())
+            + usize::from(self.migration.is_some())
+    }
+}
+
+/// Cleaned table CTE + provenance produced by composing all active warehouse traps on `table`.
+struct CleanedTableView {
+    cte_sql: String,
+    from_name: String,
+    time_col: String,
+    elicited_beat_ids: Vec<String>,
+    intervention_types: Vec<String>,
+}
+
+fn build_cleaned_table_view(
+    ctx: &IrCtx<'_>,
+    table: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+) -> Option<CleanedTableView> {
+    let (tbl, time_col) = ctx.live_timed_table(table)?;
+    let traps = traps_by_table.get(table);
+    let mut beat_ids: Vec<String> = Vec::new();
+    let mut iv_types: Vec<String> = Vec::new();
+    let mut push_prov = |bid: &str, kind: &str| {
+        if !beat_ids.iter().any(|b| b == bid) {
+            beat_ids.push(bid.to_owned());
+        }
+        if !iv_types.iter().any(|k| k == kind) {
+            iv_types.push(kind.to_owned());
+        }
+    };
+
+    let non_pk_cols: Vec<&str> = tbl
+        .columns
+        .iter()
+        .filter(|c| c.name != tbl.pkey)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut ctes: Vec<String> = Vec::new();
+    let mut cur_src = table.to_owned();
+
+    if let Some(dup_bid) = traps.and_then(|tr| tr.dup_beat_id.as_deref())
+        && !non_pk_cols.is_empty()
+    {
+        push_prov(dup_bid, "duplicate_row");
+        let part = non_pk_cols.join(", ");
+        ctes.push(format!(
+            "__dedup AS (SELECT * FROM {cur_src} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part} ORDER BY {}) = 1)",
+            tbl.pkey
+        ));
+        "__dedup".clone_into(&mut cur_src);
+    }
+
+    let mut col_exprs: Vec<String> = Vec::new();
+    let mut needs_norm = false;
+    for col in &tbl.columns {
+        let mut expr = format!("src.{}", col.name);
+        if let Some(tr) = traps {
+            for sc in tr.scales.iter().filter(|s| s.col == col.name) {
+                needs_norm = true;
+                let kind = if (sc.multiplier + 1.0).abs() < 1e-6 { "sign_flip" } else { "scale_value" };
+                push_prov(&sc.beat_id, kind);
+                expr = format!(
+                    "CASE WHEN src.{time_col} >= TIMESTAMP '{}' AND src.{time_col} < TIMESTAMP '{}' THEN ({expr})::DOUBLE / {} ELSE ({expr})::DOUBLE END",
+                    sc.start_iso, sc.end_iso, sc.multiplier
+                );
+            }
+            for sn in tr.sentinels.iter().filter(|s| s.col == col.name) {
+                needs_norm = true;
+                push_prov(&sn.beat_id, "sentinel_null");
+                expr = format!("NULLIF({expr}, {})", sn.sentinel_value);
+            }
+            for cr in tr.cat_renames.iter().filter(|c| c.col == col.name) {
+                needs_norm = true;
+                push_prov(&cr.beat_id, "rename_category");
+                expr = format!(
+                    "CASE WHEN {expr} = '{}' THEN '{}' ELSE {expr} END",
+                    sql_escape(&cr.new_label),
+                    sql_escape(&cr.old_label)
+                );
+            }
+        }
+        col_exprs.push(format!("{expr} AS {}", col.name));
+    }
+
+    let mut joins: Vec<String> = Vec::new();
+    let mut wheres: Vec<String> = Vec::new();
+    if let Some(tr) = traps {
+        for tl in &tr.test_leaks {
+            push_prov(&tl.beat_id, "leak_test_accounts");
+            wheres.push(format!(
+                "(src.{} IS NULL OR src.{} NOT LIKE '{}\\_%' ESCAPE '\\')",
+                tl.col,
+                tl.col,
+                sql_escape(&tl.prefix)
+            ));
+        }
+        for (i, ip) in tr.inactive_parent_fks.iter().enumerate() {
+            if ctx.has_table(&ip.parent_table) {
+                push_prov(&ip.beat_id, "inactive_parent_activity");
+                let alias = format!("__ip{i}");
+                joins.push(format!(
+                    "LEFT JOIN {} {alias} ON {alias}.{} = src.{}",
+                    ip.parent_table, ip.parent_pk, ip.fk_col
+                ));
+                wheres.push(format!("({alias}.status IS NULL OR {alias}.status != 'inactive')"));
+            }
+        }
+    }
+    for (i, fk) in tbl.foreign_keys.iter().enumerate() {
+        if let Some(p_traps) = traps_by_table.get(&fk.references)
+            && !p_traps.test_leaks.is_empty()
+            && let Some(parent) = ctx.find_table(&fk.references)
+            && ctx.has_table(&fk.references)
+        {
+            let alias = format!("__ptl{i}");
+            joins.push(format!(
+                "LEFT JOIN {} {alias} ON {alias}.{} = src.{}",
+                parent.name, parent.pkey, fk.column
+            ));
+            for tl in &p_traps.test_leaks {
+                push_prov(&tl.beat_id, "leak_test_accounts");
+                wheres.push(format!(
+                    "({alias}.{} IS NULL OR {alias}.{} NOT LIKE '{}\\_%' ESCAPE '\\')",
+                    tl.col,
+                    tl.col,
+                    sql_escape(&tl.prefix)
+                ));
+            }
+        }
+    }
+
+    if needs_norm || !wheres.is_empty() {
+        let join_sql = if joins.is_empty() { String::new() } else { format!(" {}", joins.join(" ")) };
+        let where_sql = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", wheres.join(" AND "))
+        };
+        ctes.push(format!(
+            "__cleaned AS (SELECT {} FROM {cur_src} src{join_sql}{where_sql})",
+            col_exprs.join(", ")
+        ));
+        "__cleaned".clone_into(&mut cur_src);
+    }
+
+    let cte_sql = if ctes.is_empty() { String::new() } else { format!("WITH {}", ctes.join(", ")) };
+    Some(CleanedTableView {
+        cte_sql,
+        from_name: cur_src,
+        time_col: time_col.to_owned(),
+        elicited_beat_ids: beat_ids,
+        intervention_types: iv_types,
+    })
+}
+
 /// Compile fired narrative beats (up to `anchor`) into families of non-leading stakeholder KPIs
 /// solvable strictly from the single current production snapshot (`main`).
 pub fn compile_ir_analytical_tasks(
@@ -389,9 +595,10 @@ pub fn compile_ir_analytical_tasks(
         config,
     };
 
-    // Pre-index canonical unit-scale incidents and table migrations for multi-beat composition.
+    // Pre-index all fired warehouse traps per table for multi-trap composition and WorldOp tasks.
     let mut scale_by_table: BTreeMap<String, Vec<ScaleIncidentInfo>> = BTreeMap::new();
     let mut migrations_by_table: BTreeMap<String, MigrationInfo> = BTreeMap::new();
+    let mut traps_by_table: BTreeMap<String, TableTraps> = BTreeMap::new();
     for beat in &timeline.beats {
         if world.start().plus_days(beat.day) > ctx.anchor {
             continue;
@@ -400,17 +607,74 @@ pub fn compile_ir_analytical_tasks(
             match iv {
                 Intervention::Warehouse(WarehouseOp::IngestIncident {
                     table,
-                    duration_days: Some(duration_days),
-                    op: IngestOp::ScaleValue { column: col, multiplier },
-                }) if (*multiplier - 1.0).abs() > 1e-6 && is_canonical_unit_factor(*multiplier) => {
-                    let (start_iso, end_iso) = ctx.beat_window(beat, *duration_days);
-                    scale_by_table.entry(table.clone()).or_default().push(ScaleIncidentInfo {
+                    duration_days,
+                    op,
+                }) => match op {
+                    IngestOp::ScaleValue { column: col, multiplier }
+                        if (*multiplier + 1.0).abs() < 1e-6
+                            || ((*multiplier - 1.0).abs() > 1e-6 && is_canonical_unit_factor(*multiplier)) =>
+                    {
+                        let (start_iso, end_iso) = ctx.beat_window(beat, duration_days.unwrap_or(14.0));
+                        let info = ScaleIncidentInfo {
+                            beat_id: beat.id.clone(),
+                            col: col.clone(),
+                            start_iso,
+                            end_iso,
+                            multiplier: *multiplier,
+                        };
+                        if (*multiplier + 1.0).abs() >= 1e-6 {
+                            scale_by_table.entry(table.clone()).or_default().push(info.clone());
+                        }
+                        traps_by_table.entry(table.clone()).or_default().scales.push(info);
+                    }
+                    IngestOp::SentinelNull { column: col, sentinel_value, .. } => {
+                        traps_by_table.entry(table.clone()).or_default().sentinels.push(SentinelInfo {
+                            beat_id: beat.id.clone(),
+                            col: col.clone(),
+                            sentinel_value: *sentinel_value,
+                        });
+                    }
+                    IngestOp::RenameCategory { column: col, old_label, new_label } => {
+                        traps_by_table.entry(table.clone()).or_default().cat_renames.push(CatRenameInfo {
+                            beat_id: beat.id.clone(),
+                            col: col.clone(),
+                            old_label: old_label.clone(),
+                            new_label: new_label.clone(),
+                        });
+                    }
+                    IngestOp::DuplicateRow { .. } => {
+                        traps_by_table.entry(table.clone()).or_default().dup_beat_id = Some(beat.id.clone());
+                    }
+                    _ => {}
+                },
+                Intervention::Warehouse(WarehouseOp::LeakTestAccounts { table, column, prefix, .. }) => {
+                    traps_by_table.entry(table.clone()).or_default().test_leaks.push(TestLeakInfo {
                         beat_id: beat.id.clone(),
-                        col: col.clone(),
-                        start_iso,
-                        end_iso,
-                        multiplier: *multiplier,
+                        col: column.clone(),
+                        prefix: prefix.clone(),
                     });
+                }
+                Intervention::Warehouse(WarehouseOp::JoinIncident {
+                    child_table,
+                    fk_column,
+                    op: JoinOp::InactiveParentActivity { .. },
+                    ..
+                }) => {
+                    if let Some(child_t) = ctx.find_table(child_table)
+                        && let Some(fk) = child_t.foreign_keys.iter().find(|f| f.column == *fk_column)
+                        && let Some(parent_t) = ctx.find_table(&fk.references)
+                    {
+                        traps_by_table
+                            .entry(child_table.clone())
+                            .or_default()
+                            .inactive_parent_fks
+                            .push(InactiveParentFkInfo {
+                                beat_id: beat.id.clone(),
+                                fk_col: fk_column.clone(),
+                                parent_table: parent_t.name.clone(),
+                                parent_pk: parent_t.pkey.clone(),
+                            });
+                    }
                 }
                 Intervention::Warehouse(WarehouseOp::MigrateTable { from_table, to_table, .. }) => {
                     let info = MigrationInfo {
@@ -419,7 +683,8 @@ pub fn compile_ir_analytical_tasks(
                         to_table: to_table.clone(),
                     };
                     migrations_by_table.insert(from_table.clone(), info.clone());
-                    migrations_by_table.insert(to_table.clone(), info);
+                    migrations_by_table.insert(to_table.clone(), info.clone());
+                    traps_by_table.entry(to_table.clone()).or_default().migration = Some(info);
                 }
                 _ => {}
             }
@@ -430,6 +695,18 @@ pub fn compile_ir_analytical_tasks(
     let mut skipped_reasons = Vec::new();
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
 
+    // 1. Composed multi-trap tasks (tables hit by >= 2 distinct warehouse traps simultaneously).
+    for (key, mut task) in compile_composed_multitrap_tasks(&ctx, &traps_by_table, &mut skipped_reasons) {
+        if tasks.len() >= config.max_tasks {
+            break;
+        }
+        if seen_keys.insert(key) {
+            task.task_id = format!("ir_{:03}", tasks.len() + 1);
+            tasks.push(task);
+        }
+    }
+
+    // 2. Per-beat World and Warehouse task families.
     for beat in &timeline.beats {
         if world.start().plus_days(beat.day) > ctx.anchor {
             continue;
@@ -444,6 +721,7 @@ pub fn compile_ir_analytical_tasks(
                 iv,
                 &scale_by_table,
                 &migrations_by_table,
+                &traps_by_table,
                 &mut skipped_reasons,
             );
             for (key, mut task) in batch {
@@ -481,6 +759,7 @@ fn compile_intervention(
     iv: &Intervention,
     scale_by_table: &BTreeMap<String, Vec<ScaleIncidentInfo>>,
     migrations_by_table: &BTreeMap<String, MigrationInfo>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
     skipped: &mut Vec<String>,
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     match iv {
@@ -547,31 +826,96 @@ fn compile_intervention(
             JoinOp::OrphanFk { .. } | JoinOp::HardDeleteParent { .. } => {
                 compile_fk_outage_family(ctx, beat, child_table, fk_column, skipped)
             }
-            JoinOp::InactiveParentActivity { .. } => Vec::new(),
+            JoinOp::InactiveParentActivity { .. } => {
+                compile_inactive_parent_family(ctx, beat, child_table, fk_column, skipped)
+            }
         },
         Intervention::Warehouse(WarehouseOp::LaunchTable { table, seed_rows })
             if seed_rows.unwrap_or(0) > 0 =>
         {
             compile_launch_organic_family(ctx, beat, table, skipped)
         }
-        Intervention::World(WorldOp::MassLifecycle { table, action, .. }) => match action {
-            LifecycleOp::Deactivate | LifecycleOp::AnnounceDeactivate { .. } => {
-                compile_deactivation_family(ctx, beat, table, skipped)
+        Intervention::World(world_op) => match world_op {
+            WorldOp::MassLifecycle { table, action, .. } => match action {
+                LifecycleOp::Deactivate | LifecycleOp::AnnounceDeactivate { .. } => {
+                    compile_deactivation_family(ctx, beat, table, skipped)
+                }
+                LifecycleOp::RestateRecent { new_status, .. } => compile_net_revenue_composed_family(
+                    ctx,
+                    beat,
+                    table,
+                    new_status.as_deref(),
+                    scale_by_table.get(table).map_or(&[], Vec::as_slice),
+                    skipped,
+                ),
+                LifecycleOp::ShiftLevel { .. } => Vec::new(),
+            },
+            WorldOp::ReversalBurst { table, amount_col, .. } => {
+                compile_reversal_burst_family(ctx, beat, table, amount_col, skipped)
             }
-            LifecycleOp::RestateRecent { new_status, .. } => compile_net_revenue_composed_family(
+            WorldOp::ShiftNode { table, node, selector, delta_z, .. } => compile_world_regime_shift_family(
                 ctx,
                 beat,
                 table,
-                new_status.as_deref(),
-                scale_by_table.get(table).map_or(&[], Vec::as_slice),
+                node,
+                selector,
+                *delta_z,
+                "shift_node",
+                traps_by_table,
                 skipped,
             ),
-            LifecycleOp::ShiftLevel { .. } => Vec::new(),
+            WorldOp::PerturbEntities { table, selector, node_offsets, .. } => {
+                if let Some((node, &delta_z)) = node_offsets.iter().next() {
+                    compile_world_regime_shift_family(
+                        ctx,
+                        beat,
+                        table,
+                        node,
+                        selector,
+                        delta_z,
+                        "perturb_entities",
+                        traps_by_table,
+                        skipped,
+                    )
+                } else {
+                    Vec::new()
+                }
+            }
+            WorldOp::ScaleRate { table, .. } => {
+                compile_world_rate_surge_family(ctx, beat, table, "scale_rate", traps_by_table, skipped)
+            }
+            WorldOp::ShiftWorldFactor { factor, delta_z, .. } => {
+                compile_world_macro_factor_family(ctx, beat, factor, *delta_z, traps_by_table, skipped)
+            }
+            WorldOp::CohortActivity { table, duration_days, .. } => {
+                compile_world_cohort_burst_family(ctx, beat, table, *duration_days, traps_by_table, skipped)
+            }
+            WorldOp::ShiftEdge { table, target_node, source_scope, source_node, .. } => {
+                compile_world_edge_shift_family(
+                    ctx,
+                    beat,
+                    table,
+                    target_node,
+                    source_scope,
+                    source_node,
+                    traps_by_table,
+                    skipped,
+                )
+            }
+            WorldOp::CausalTrigger { source_table, target_table, delay_days, .. } => {
+                compile_world_causal_cascade_family(
+                    ctx,
+                    beat,
+                    source_table,
+                    target_table,
+                    *delay_days,
+                    traps_by_table,
+                    skipped,
+                )
+            }
+            WorldOp::SpawnCohort { .. } | WorldOp::ShiftLinking { .. } => Vec::new(),
         },
-        Intervention::World(WorldOp::ReversalBurst { table, amount_col, .. }) => {
-            compile_reversal_burst_family(ctx, beat, table, amount_col, skipped)
-        }
-        _ => Vec::new(),
+        Intervention::Warehouse(_) => Vec::new(),
     }
 }
 
@@ -2045,6 +2389,747 @@ fn window_rescale_expr(
         "CASE WHEN {alias}{time_col} >= TIMESTAMPTZ '{start_iso}' AND {alias}{time_col} < TIMESTAMPTZ '{end_iso}' \
               THEN {alias}{col} / ({mult}) ELSE {alias}{col} END"
     )
+}
+
+// =============================================================================
+// Composed multi-trap tasks (tables hit by >= 2 distinct warehouse traps)
+// =============================================================================
+
+fn sql_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn pick_numeric_col(tbl: &Table) -> Option<&str> {
+    first_metric_col(tbl, ColumnType::Float)
+        .or_else(|| first_metric_col(tbl, ColumnType::Int))
+        .map(|c| c.name.as_str())
+}
+
+fn compile_composed_multitrap_tasks(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.len() < 2 || traps.distinct_trap_count() == 0 {
+            continue;
+        }
+        let Some((tbl, time_col)) = ctx.live_timed_table(table) else { continue };
+        let tbl_label = humanize_table_name(table);
+        let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+        let from_t = &view.from_name;
+
+        // 1. Composed monthly numeric KPI (if any numeric column exists).
+        if let Some(col) = traps
+            .scales
+            .first()
+            .map(|s| s.col.as_str())
+            .or_else(|| traps.sentinels.first().map(|s| s.col.as_str()))
+            .or_else(|| pick_numeric_col(tbl))
+        {
+            let col_label = humanize_column_name(col);
+            let use_avg = !traps.sentinels.is_empty() && traps.scales.is_empty();
+            let (agg, role, desc, phrase) = if use_avg {
+                ("AVG", "avg_value", format!("monthly average {col_label}"), format!("average {col_label}"))
+            } else {
+                ("SUM", "total_value", format!("monthly total {col_label}"), format!("total {col_label}"))
+            };
+            let gold = format!(
+                "{prefix}SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, \
+                 ROUND({agg}({col})::DOUBLE, 2) AS {role} \
+                 FROM {from_t} WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+            );
+            let naive = format!(
+                "SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, \
+                 ROUND({agg}({col})::DOUBLE, 2) AS {role} \
+                 FROM {table} WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+            );
+            match ctx.try_emit(
+                format!("composed_multitrap:{table}:{col}"),
+                format!(
+                    "What is the monthly {phrase} across clean {tbl_label} records, \
+                     ordered by UTC calendar month?"
+                ),
+                gold,
+                &[&naive],
+                monthly_float_contract(role, &desc, 1e-2, 1e-2),
+                view.elicited_beat_ids.clone(),
+                view.intervention_types.clone(),
+            ) {
+                Ok(item) => out.push(item),
+                Err(e) => skipped.push(format!("composed_multitrap:{table}:{col}: {e}")),
+            }
+        }
+
+        // 2. Composed monthly clean row count (catches duplicates + test leaks + inactive-parent ghosts).
+        let gold_cnt = format!(
+            "{prefix}SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, \
+             COUNT(*)::BIGINT AS record_count FROM {from_t} GROUP BY 1 ORDER BY 1"
+        );
+        let naive_cnt = format!(
+            "SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, \
+             COUNT(*)::BIGINT AS record_count FROM {table} GROUP BY 1 ORDER BY 1"
+        );
+        match ctx.try_emit(
+            format!("composed_multitrap_count:{table}"),
+            format!(
+                "What is the monthly count of valid {tbl_label} records, \
+                 ordered by UTC calendar month?"
+            ),
+            gold_cnt,
+            &[&naive_cnt],
+            monthly_int_contract("record_count", &format!("monthly valid {tbl_label} count")),
+            view.elicited_beat_ids.clone(),
+            view.intervention_types.clone(),
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("composed_multitrap_count:{table}: {e}")),
+        }
+    }
+    out
+}
+
+// =============================================================================
+// Family: InactiveParentActivity (JoinIncident ghost activity on inactive parents)
+// =============================================================================
+
+fn compile_inactive_parent_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    child_table: &str,
+    fk_column: &str,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some((child_t, time_col)) = ctx.live_timed_table(child_table) else { return out };
+    let Some(fk) = child_t.foreign_keys.iter().find(|f| f.column == fk_column) else { return out };
+    if !ctx.has_table(&fk.references) {
+        return out;
+    }
+    let Some(parent_t) = ctx.find_table(&fk.references) else { return out };
+    if !parent_t.columns.iter().any(|c| c.name == "status") {
+        return out;
+    }
+
+    let child_label = humanize_table_name(child_table);
+    let parent_label = humanize_table_name(&parent_t.name);
+    let gold = format!(
+        "SELECT CAST(DATE_TRUNC('month', c.{time_col}) AS DATE) AS month, COUNT(*)::BIGINT AS active_count \
+         FROM {child_table} c \
+         JOIN {} p ON p.{} = c.{fk_column} \
+         WHERE p.status != 'inactive' \
+         GROUP BY 1 ORDER BY 1",
+        parent_t.name, parent_t.pkey
+    );
+    let naive = format!(
+        "SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, COUNT(*)::BIGINT AS active_count \
+         FROM {child_table} GROUP BY 1 ORDER BY 1"
+    );
+    match ctx.try_emit(
+        format!("inactive_parent:{child_table}:{fk_column}"),
+        format!(
+            "What is the monthly count of {child_label} records belonging to active {parent_label}, \
+             ordered by UTC calendar month?"
+        ),
+        gold,
+        &[&naive],
+        monthly_int_contract(
+            "active_count",
+            &format!("monthly {child_label} count for active {parent_label}"),
+        ),
+        vec![beat.id.clone()],
+        vec!["inactive_parent_activity".to_owned()],
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("inactive_parent:{child_table}:{fk_column}: {e}")),
+    }
+    out
+}
+
+// =============================================================================
+// WorldOp Family 1: Regime-shift segment attribution (ShiftNode, PerturbEntities)
+// =============================================================================
+
+fn resolve_world_numeric_col<'a>(tbl: &'a Table, node: &str) -> Option<&'a str> {
+    if let Some(c) =
+        tbl.columns.iter().find(|c| c.name == node && matches!(c.dtype, ColumnType::Float | ColumnType::Int))
+    {
+        return Some(c.name.as_str());
+    }
+    pick_numeric_col(tbl)
+}
+
+fn resolve_selector_group_col<'a>(
+    ctx: &IrCtx<'a>,
+    tbl: &'a Table,
+    selector: &Selector,
+) -> Option<(Option<(&'a Table, &'a str)>, &'a str)> {
+    if let Selector::Category { column, .. } = selector {
+        if let Some(c) = tbl.columns.iter().find(|c| c.name == *column && c.dtype == ColumnType::String) {
+            return Some((None, c.name.as_str()));
+        }
+        for fk in &tbl.foreign_keys {
+            if ctx.has_table(&fk.references)
+                && let Some(parent) = ctx.find_table(&fk.references)
+                && let Some(c) =
+                    parent.columns.iter().find(|c| c.name == *column && c.dtype == ColumnType::String)
+            {
+                return Some((Some((parent, fk.column.as_str())), c.name.as_str()));
+            }
+        }
+    }
+    if let Some(cat) = first_category_col(tbl) {
+        return Some((None, cat));
+    }
+    for fk in &tbl.foreign_keys {
+        if ctx.has_table(&fk.references)
+            && let Some(parent) = ctx.find_table(&fk.references)
+            && let Some(cat) = first_category_col(parent)
+        {
+            return Some((Some((parent, fk.column.as_str())), cat));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_world_regime_shift_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    table: &str,
+    node: &str,
+    selector: &Selector,
+    delta_z: f64,
+    op_kind: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some((tbl, _)) = ctx.live_timed_table(table) else { return out };
+    let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { return out };
+    let Some(num_col) = resolve_world_numeric_col(tbl, node) else { return out };
+    let Some((parent_join, group_col)) = resolve_selector_group_col(ctx, tbl, selector) else { return out };
+
+    let cutover = iso_date(ctx.world.start().plus_days(beat.day));
+    let tbl_label = humanize_table_name(table);
+    let col_label = humanize_column_name(num_col);
+    let grp_label = humanize_column_name(group_col);
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_t = &view.from_name;
+    let time_col = &view.time_col;
+
+    let (join_sql, seg_expr) = match parent_join {
+        Some((parent, fk_col)) => (
+            format!(" JOIN {} p ON p.{} = t.{fk_col}", parent.name, parent.pkey),
+            format!("p.{group_col}"),
+        ),
+        None => (String::new(), format!("t.{group_col}")),
+    };
+
+    let dir_phrase = if delta_z >= 0.0 { "increase" } else { "decrease" };
+    let diff_expr = if delta_z >= 0.0 {
+        format!(
+            "AVG(CASE WHEN t.{time_col} >= DATE '{cutover}' THEN t.{num_col}::DOUBLE END) - \
+             AVG(CASE WHEN t.{time_col} < DATE '{cutover}' THEN t.{num_col}::DOUBLE END)"
+        )
+    } else {
+        format!(
+            "AVG(CASE WHEN t.{time_col} < DATE '{cutover}' THEN t.{num_col}::DOUBLE END) - \
+             AVG(CASE WHEN t.{time_col} >= DATE '{cutover}' THEN t.{num_col}::DOUBLE END)"
+        )
+    };
+
+    let tie_sql = format!(
+        "{prefix}SELECT {seg_expr} AS segment, ({diff_expr}) AS shift \
+         FROM {from_t} t{join_sql} \
+         WHERE {seg_expr} IS NOT NULL AND t.{num_col} IS NOT NULL \
+         GROUP BY 1 HAVING COUNT(CASE WHEN t.{time_col} < DATE '{cutover}' THEN 1 END) >= 5 \
+         AND COUNT(CASE WHEN t.{time_col} >= DATE '{cutover}' THEN 1 END) >= 5 \
+         ORDER BY shift DESC NULLS LAST LIMIT 2"
+    );
+    let gold = format!(
+        "{prefix}SELECT segment FROM (\
+         SELECT {seg_expr} AS segment, ({diff_expr}) AS shift \
+         FROM {from_t} t{join_sql} \
+         WHERE {seg_expr} IS NOT NULL AND t.{num_col} IS NOT NULL \
+         GROUP BY 1 HAVING COUNT(CASE WHEN t.{time_col} < DATE '{cutover}' THEN 1 END) >= 5 \
+         AND COUNT(CASE WHEN t.{time_col} >= DATE '{cutover}' THEN 1 END) >= 5 \
+         ORDER BY shift DESC NULLS LAST LIMIT 1)"
+    );
+    // Naive mistake: picks the segment with highest overall average across the entire horizon.
+    let naive = format!(
+        "SELECT segment FROM (\
+         SELECT {seg_expr} AS segment, AVG(t.{num_col}::DOUBLE) AS overall_avg \
+         FROM {table} t{join_sql} \
+         WHERE {seg_expr} IS NOT NULL AND t.{num_col} IS NOT NULL \
+         GROUP BY 1 ORDER BY overall_avg DESC NULLS LAST LIMIT 1)"
+    );
+
+    let mut beat_ids = view.elicited_beat_ids;
+    if !beat_ids.iter().any(|b| b == &beat.id) {
+        beat_ids.push(beat.id.clone());
+    }
+    let mut iv_types = view.intervention_types;
+    if !iv_types.iter().any(|k| k == op_kind) {
+        iv_types.push(op_kind.to_owned());
+    }
+
+    match ctx.try_emit_investigative(
+        format!("world_regime_shift:{table}:{node}:{cutover}"),
+        format!(
+            "Comparing average {col_label} in {tbl_label} before {cutover} versus on or after {cutover}, \
+             which {grp_label} experienced the largest {dir_phrase}?"
+        ),
+        gold,
+        &tie_sql,
+        &[&naive],
+        single_winner_contract("segment", "string", &format!("{grp_label} with largest shift")),
+        beat_ids,
+        iv_types,
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("world_regime_shift:{table}:{node}: {e}")),
+    }
+    out
+}
+
+// =============================================================================
+// WorldOp Family 2: Volume surge / MoM inflection (ScaleRate)
+// =============================================================================
+
+fn compile_world_rate_surge_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    table: &str,
+    op_kind: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { return out };
+    let tbl_label = humanize_table_name(table);
+    let from_t = &view.from_name;
+    let time_col = &view.time_col;
+    let cte_head = if view.cte_sql.is_empty() {
+        "WITH ".to_owned()
+    } else {
+        format!("{}, ", view.cte_sql)
+    };
+
+    let tie_sql = format!(
+        "{cte_head}monthly AS (\
+         SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, COUNT(*)::DOUBLE AS n \
+         FROM {from_t} GROUP BY 1), \
+         deltas AS (\
+         SELECT month, n - LAG(n) OVER (ORDER BY month) AS mom_delta FROM monthly) \
+         SELECT month, mom_delta FROM deltas WHERE mom_delta IS NOT NULL ORDER BY mom_delta DESC LIMIT 2"
+    );
+    let gold = format!(
+        "{cte_head}monthly AS (\
+         SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, COUNT(*)::DOUBLE AS n \
+         FROM {from_t} GROUP BY 1), \
+         deltas AS (\
+         SELECT month, n - LAG(n) OVER (ORDER BY month) AS mom_delta FROM monthly) \
+         SELECT month FROM deltas WHERE mom_delta IS NOT NULL ORDER BY mom_delta DESC LIMIT 1"
+    );
+    // Naive mistake: picks the month with highest absolute volume instead of largest MoM jump.
+    let naive = format!(
+        "SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month \
+         FROM {table} GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1"
+    );
+
+    let mut beat_ids = view.elicited_beat_ids;
+    if !beat_ids.iter().any(|b| b == &beat.id) {
+        beat_ids.push(beat.id.clone());
+    }
+    let mut iv_types = view.intervention_types;
+    if !iv_types.iter().any(|k| k == op_kind) {
+        iv_types.push(op_kind.to_owned());
+    }
+
+    match ctx.try_emit_investigative(
+        format!("world_rate_surge:{table}:{}", beat.id),
+        format!(
+            "Which UTC calendar month saw the largest month-over-month increase in {tbl_label} volume?"
+        ),
+        gold,
+        &tie_sql,
+        &[&naive],
+        single_winner_contract("month", "date", "month with largest MoM volume increase"),
+        beat_ids,
+        iv_types,
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("world_rate_surge:{table}: {e}")),
+    }
+    out
+}
+
+// =============================================================================
+// WorldOp Family 3: Shared macro latent shift (ShiftWorldFactor)
+// =============================================================================
+
+fn compile_world_macro_factor_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    factor: &str,
+    _delta_z: f64,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some((tbl, _)) = ctx
+        .world
+        .schema
+        .tables
+        .iter()
+        .filter_map(|t| ctx.live_timed_table(&t.name))
+        .find(|(t, _)| !t.foreign_keys.is_empty() && pick_numeric_col(t).is_some())
+    else {
+        return out;
+    };
+
+    if factor == "macro_demand" {
+        let mut surge = compile_world_rate_surge_family(
+            ctx,
+            beat,
+            &tbl.name,
+            "shift_world_factor",
+            traps_by_table,
+            skipped,
+        );
+        out.append(&mut surge);
+    }
+
+    let Some(view) = build_cleaned_table_view(ctx, &tbl.name, traps_by_table) else { return out };
+    let Some(num_col) = pick_numeric_col(tbl) else { return out };
+    let cutover = iso_date(ctx.world.start().plus_days(beat.day));
+    let tbl_label = humanize_table_name(&tbl.name);
+    let col_label = humanize_column_name(num_col);
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_t = &view.from_name;
+    let time_col = &view.time_col;
+
+    let gold = format!(
+        "{prefix}SELECT CASE WHEN {time_col} < DATE '{cutover}' THEN 'before' ELSE 'after' END AS period, \
+         ROUND(AVG({num_col}::DOUBLE), 2) AS avg_value \
+         FROM {from_t} WHERE {num_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+    );
+    let naive = format!(
+        "SELECT CASE WHEN {time_col} < DATE '{cutover}' THEN 'before' ELSE 'after' END AS period, \
+         ROUND((SELECT AVG({num_col}::DOUBLE) FROM {0} WHERE {num_col} IS NOT NULL), 2) AS avg_value \
+         FROM {0} WHERE {num_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+        tbl.name
+    );
+
+    let mut beat_ids = view.elicited_beat_ids;
+    if !beat_ids.iter().any(|b| b == &beat.id) {
+        beat_ids.push(beat.id.clone());
+    }
+    let mut iv_types = view.intervention_types;
+    if !iv_types.iter().any(|k| k == "shift_world_factor") {
+        iv_types.push("shift_world_factor".to_owned());
+    }
+
+    match ctx.try_emit(
+        format!("world_macro_factor:{factor}:{}:{}", tbl.name, beat.id),
+        format!(
+            "Compare the average {col_label} in {tbl_label} before {cutover} ('before') \
+             versus on or after {cutover} ('after')."
+        ),
+        gold,
+        &[&naive],
+        OutputContract {
+            grain: "one row per period ('after', 'before')".to_owned(),
+            columns: vec![
+                col_spec("period", "string", "'before' or 'after'"),
+                col_spec("avg_value", "float", &format!("average {col_label}")),
+            ],
+            ordered: true,
+            order_by_roles: vec!["period".to_owned()],
+            rtol: 1e-2,
+            atol: 1e-2,
+            allow_percent_scale: false,
+        },
+        beat_ids,
+        iv_types,
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("world_macro_factor:{factor}: {e}")),
+    }
+    out
+}
+
+// =============================================================================
+// WorldOp Family 4: Cohort / ring burst attribution (CohortActivity)
+// =============================================================================
+
+fn compile_world_cohort_burst_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    table: &str,
+    duration_days: f64,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some((tbl, _)) = ctx.live_timed_table(table) else { return out };
+    let Some(fk) = tbl.foreign_keys.iter().find(|f| ctx.has_table(&f.references)) else { return out };
+    let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { return out };
+
+    let (start_iso, end_iso) = ctx.beat_window(beat, duration_days);
+    let start_day = iso_date(ctx.world.start().plus_days(beat.day));
+    let end_day = iso_date(ctx.world.start().plus_days(beat.day + duration_days));
+    let tbl_label = humanize_table_name(table);
+    let fk_label = humanize_column_name(&fk.column);
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_t = &view.from_name;
+    let time_col = &view.time_col;
+
+    let tie_sql = format!(
+        "{prefix}SELECT {0} AS entity_id, COUNT(*)::DOUBLE AS n \
+         FROM {from_t} \
+         WHERE {time_col} >= TIMESTAMP '{start_iso}' AND {time_col} < TIMESTAMP '{end_iso}' \
+         AND {0} IS NOT NULL \
+         GROUP BY 1 ORDER BY n DESC, entity_id ASC LIMIT 2",
+        fk.column
+    );
+    let gold = format!(
+        "{prefix}SELECT CAST({0} AS VARCHAR) AS entity_id \
+         FROM {from_t} \
+         WHERE {time_col} >= TIMESTAMP '{start_iso}' AND {time_col} < TIMESTAMP '{end_iso}' \
+         AND {0} IS NOT NULL \
+         GROUP BY 1 ORDER BY COUNT(*) DESC, entity_id ASC LIMIT 1",
+        fk.column
+    );
+    // Naive mistake: ranks across the entire table horizon instead of the burst window.
+    let naive = format!(
+        "SELECT CAST({0} AS VARCHAR) AS entity_id \
+         FROM {table} WHERE {0} IS NOT NULL \
+         GROUP BY 1 ORDER BY COUNT(*) DESC, entity_id ASC LIMIT 1",
+        fk.column
+    );
+
+    let mut beat_ids = view.elicited_beat_ids;
+    if !beat_ids.iter().any(|b| b == &beat.id) {
+        beat_ids.push(beat.id.clone());
+    }
+    let mut iv_types = view.intervention_types;
+    if !iv_types.iter().any(|k| k == "cohort_activity") {
+        iv_types.push("cohort_activity".to_owned());
+    }
+
+    match ctx.try_emit_investigative(
+        format!("world_cohort_burst:{table}:{}:{start_day}", fk.column),
+        format!(
+            "Between {start_day} and {end_day}, which {fk_label} generated the most {tbl_label} records?"
+        ),
+        gold,
+        &tie_sql,
+        &[&naive],
+        single_winner_contract("entity_id", "string", &format!("top {fk_label} in window")),
+        beat_ids,
+        iv_types,
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("world_cohort_burst:{table}: {e}")),
+    }
+    out
+}
+
+// =============================================================================
+// WorldOp Family 5: Cross-table / intra-table causal edge shift (ShiftEdge)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn compile_world_edge_shift_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    table: &str,
+    target_node: &str,
+    source_scope: &str,
+    source_node: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some((tbl, _)) = ctx.live_timed_table(table) else { return out };
+    let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { return out };
+    let Some(tgt_col) = resolve_world_numeric_col(tbl, target_node) else { return out };
+
+    let (join_sql, src_expr, src_label) = if source_scope == "self" {
+        let Some(src_col) = resolve_world_numeric_col(tbl, source_node) else { return out };
+        if src_col == tgt_col {
+            return out;
+        }
+        (String::new(), format!("t.{src_col}::DOUBLE"), humanize_column_name(src_col))
+    } else if let Some(fk) = tbl.foreign_keys.iter().find(|f| f.references == source_scope)
+        && ctx.has_table(&fk.references)
+        && let Some(parent) = ctx.find_table(&fk.references)
+        && let Some(src_col) = resolve_world_numeric_col(parent, source_node)
+    {
+        (
+            format!(" JOIN {} p ON p.{} = t.{}", parent.name, parent.pkey, fk.column),
+            format!("p.{src_col}::DOUBLE"),
+            format!("{} {}", humanize_table_name(&parent.name), humanize_column_name(src_col)),
+        )
+    } else {
+        return out;
+    };
+
+    let cutover = iso_date(ctx.world.start().plus_days(beat.day));
+    let tbl_label = humanize_table_name(table);
+    let tgt_label = humanize_column_name(tgt_col);
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_t = &view.from_name;
+    let time_col = &view.time_col;
+
+    let gold = format!(
+        "{prefix}SELECT CASE WHEN t.{time_col} < DATE '{cutover}' THEN 'before' ELSE 'after' END AS period, \
+         ROUND(CORR({src_expr}, t.{tgt_col}::DOUBLE), 3) AS correlation \
+         FROM {from_t} t{join_sql} \
+         WHERE {src_expr} IS NOT NULL AND t.{tgt_col} IS NOT NULL \
+         GROUP BY 1 ORDER BY 1"
+    );
+    let join_sql2 = join_sql.replace("= t.", "= t2.");
+    let src_expr2 = src_expr.replace("t.", "t2.");
+    let naive = format!(
+        "SELECT CASE WHEN t.{time_col} < DATE '{cutover}' THEN 'before' ELSE 'after' END AS period, \
+         ROUND((SELECT CORR({src_expr2}, t2.{tgt_col}::DOUBLE) FROM {table} t2{join_sql2} \
+         WHERE {src_expr2} IS NOT NULL AND t2.{tgt_col} IS NOT NULL), 3) AS correlation \
+         FROM {table} t{join_sql} \
+         WHERE {src_expr} IS NOT NULL AND t.{tgt_col} IS NOT NULL \
+         GROUP BY 1 ORDER BY 1"
+    );
+
+    let mut beat_ids = view.elicited_beat_ids;
+    if !beat_ids.iter().any(|b| b == &beat.id) {
+        beat_ids.push(beat.id.clone());
+    }
+    let mut iv_types = view.intervention_types;
+    if !iv_types.iter().any(|k| k == "shift_edge") {
+        iv_types.push("shift_edge".to_owned());
+    }
+
+    match ctx.try_emit(
+        format!("world_edge_shift:{table}:{source_scope}:{target_node}"),
+        format!(
+            "Compute the Pearson correlation between {src_label} and {tbl_label} {tgt_label} \
+             before {cutover} ('before') versus on or after {cutover} ('after')."
+        ),
+        gold,
+        &[&naive],
+        OutputContract {
+            grain: "one row per period ('after', 'before')".to_owned(),
+            columns: vec![
+                col_spec("period", "string", "'before' or 'after'"),
+                col_spec("correlation", "float", "Pearson correlation coefficient"),
+            ],
+            ordered: true,
+            order_by_roles: vec!["period".to_owned()],
+            rtol: 2e-2,
+            atol: 2e-2,
+            allow_percent_scale: false,
+        },
+        beat_ids,
+        iv_types,
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("world_edge_shift:{table}:{source_scope}:{target_node}: {e}")),
+    }
+    out
+}
+
+// =============================================================================
+// WorldOp Family 6: Cross-table causal cascade funnel (CausalTrigger)
+// =============================================================================
+
+fn compile_world_causal_cascade_family(
+    ctx: &IrCtx<'_>,
+    beat: &NarrativeBeat,
+    source_table: &str,
+    target_table: &str,
+    delay_days: f64,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let Some((src_t, src_time)) = ctx.live_timed_table(source_table) else { return out };
+    let Some((tgt_t, tgt_time)) = ctx.live_timed_table(target_table) else { return out };
+    let Some(src_view) = build_cleaned_table_view(ctx, source_table, traps_by_table) else { return out };
+
+    let link_expr = if let Some(fk) = tgt_t.foreign_keys.iter().find(|f| f.references == source_table) {
+        format!("tgt.{} = src.{}", fk.column, src_t.pkey)
+    } else if let Some(fk) = src_t.foreign_keys.iter().find(|f| f.references == target_table) {
+        format!("src.{} = tgt.{}", fk.column, tgt_t.pkey)
+    } else if let Some((s_fk, t_fk)) = src_t.foreign_keys.iter().find_map(|sf| {
+        tgt_t
+            .foreign_keys
+            .iter()
+            .find(|tf| tf.references == sf.references)
+            .map(|tf| (sf.column.as_str(), tf.column.as_str()))
+    }) {
+        format!("tgt.{t_fk} = src.{s_fk}")
+    } else {
+        return out;
+    };
+
+    let window_days = (delay_days.max(1.0) * 3.0).ceil() as i64;
+    let src_label = humanize_table_name(source_table);
+    let tgt_label = humanize_table_name(target_table);
+    let prefix = if src_view.cte_sql.is_empty() { String::new() } else { format!("{} ", src_view.cte_sql) };
+    let from_src = &src_view.from_name;
+
+    let gold = format!(
+        "{prefix}SELECT CAST(DATE_TRUNC('month', src.{src_time}) AS DATE) AS month, \
+         ROUND(AVG(CASE WHEN EXISTS (\
+           SELECT 1 FROM {target_table} tgt \
+           WHERE {link_expr} \
+           AND tgt.{tgt_time} >= src.{src_time} \
+           AND tgt.{tgt_time} <= src.{src_time} + INTERVAL '{window_days} days'\
+         ) THEN 1.0 ELSE 0.0 END), 4) AS followup_rate \
+         FROM {from_src} src GROUP BY 1 ORDER BY 1"
+    );
+    let naive = format!(
+        "SELECT CAST(DATE_TRUNC('month', src.{src_time}) AS DATE) AS month, \
+         ROUND(AVG(CASE WHEN EXISTS (\
+           SELECT 1 FROM {target_table} tgt WHERE {link_expr}\
+         ) THEN 1.0 ELSE 0.0 END), 4) AS followup_rate \
+         FROM {source_table} src GROUP BY 1 ORDER BY 1"
+    );
+
+    let mut beat_ids = src_view.elicited_beat_ids;
+    if !beat_ids.iter().any(|b| b == &beat.id) {
+        beat_ids.push(beat.id.clone());
+    }
+    let mut iv_types = src_view.intervention_types;
+    if !iv_types.iter().any(|k| k == "causal_trigger") {
+        iv_types.push("causal_trigger".to_owned());
+    }
+
+    match ctx.try_emit(
+        format!("world_causal_cascade:{source_table}:{target_table}"),
+        format!(
+            "For each UTC calendar month, what fraction of {src_label} records are followed by \
+             a {tgt_label} record for the same entity within {window_days} days?"
+        ),
+        gold,
+        &[&naive],
+        monthly_float_contract(
+            "followup_rate",
+            &format!("fraction of {src_label} followed by {tgt_label} within {window_days} days"),
+            2e-2,
+            1e-2,
+        ),
+        beat_ids,
+        iv_types,
+    ) {
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("world_causal_cascade:{source_table}:{target_table}: {e}")),
+    }
+    out
 }
 
 fn first_metric_col(tbl: &Table, dtype: ColumnType) -> Option<&Column> {

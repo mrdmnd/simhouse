@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::causal::rates::next_arrival;
 use crate::causal::readout::{FeatureKind, category_label, logit, round_to, sigmoid};
-use crate::causal::scm::{NodeRole, SELF, Source, TIME};
+use crate::causal::scm::{NodeRole, SELF, Source, TIME, WORLD};
 use crate::error::{Result, invalid};
 use crate::narrative::{NarrativeStats, NarrativeTimeline, Selector};
 use crate::rng::{Rng, Stream};
@@ -24,7 +24,7 @@ use crate::warehouse::{
 pub(super) const CHECK_INTERVAL_DAYS: f64 = 7.0;
 const LINK_ATTEMPTS: usize = 32;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Action {
     Bootstrap,
     Arrival {
@@ -54,6 +54,12 @@ pub(super) enum Action {
         intervention_idx: usize,
         end_at: Ts,
     },
+    CausalCascade {
+        target_table: usize,
+        forced_parents: Vec<(usize, usize, i64)>,
+        beat_idx: usize,
+        intervention_idx: usize,
+    },
     NarrativeCorrect {
         table: usize,
         row_id: i64,
@@ -71,11 +77,17 @@ pub(super) enum Action {
     },
 }
 
-#[derive(Default)]
 pub(super) struct RowOverrides<'a> {
     pub(super) node_offsets: Option<&'a BTreeMap<String, f64>>,
     pub(super) category_overrides: Option<&'a BTreeMap<String, String>>,
     pub(super) cohort_id: Option<&'a str>,
+    pub(super) allow_triggers: bool,
+}
+
+impl Default for RowOverrides<'_> {
+    fn default() -> Self {
+        RowOverrides { node_offsets: None, category_overrides: None, cohort_id: None, allow_triggers: true }
+    }
 }
 
 /// Resolved column positions and causal-node indices of one table.
@@ -392,6 +404,9 @@ impl RandomSimulator {
             }
             Action::CohortBurst { beat_idx, intervention_idx, end_at } => {
                 self.on_cohort_burst(beat_idx, intervention_idx, end_at)
+            }
+            Action::CausalCascade { target_table, forced_parents, beat_idx, intervention_idx } => {
+                self.on_causal_cascade(target_table, forced_parents, beat_idx, intervention_idx)
             }
             Action::NarrativeCorrect { table, row_id, col, factor, new_status } => {
                 self.on_narrative_correct(table, row_id, col, factor, new_status)
@@ -733,10 +748,23 @@ impl RandomSimulator {
             }
         }
 
-        let (entities, layouts, engine, paths) = (&self.entities, &self.layouts, &self.engine, &self.paths);
+        let (entities, layouts, engine, paths, world_factors) = (
+            &self.entities,
+            &self.layouts,
+            &self.engine,
+            &self.paths,
+            &self.narrative.world_factor_shifts,
+        );
         let external = |src: &Source| -> f64 {
             if src.scope == TIME {
                 return src.node[1..].parse::<usize>().map_or(0.0, |k| time_values[k]);
+            }
+            if src.scope == WORLD {
+                return world_factors
+                    .iter()
+                    .filter(|sh| sh.factor == src.node)
+                    .map(|sh| sh.delta_z * sh.envelope.weight(days - sh.start_day))
+                    .sum();
             }
             let Some(k) = table.links.iter().position(|l| l.scope_name() == src.scope) else {
                 return 0.0;
@@ -968,6 +996,9 @@ impl RandomSimulator {
                 let parent = parents.iter().copied().flatten().next();
                 self.engine.schedule(at, Action::Resolve { table: t, row_id, failure, parent })?;
             }
+        }
+        if overrides.allow_triggers && !self.narrative.tables[t].world.triggers.is_empty() {
+            self.maybe_fire_causal_triggers(t, row_id, days, parents)?;
         }
         Ok(Some(row_id))
     }

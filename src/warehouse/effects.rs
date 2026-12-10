@@ -1,6 +1,6 @@
 //! The direct, signed causal effects a warehouse spec encodes: SCM edges and link elasticities.
 
-use crate::causal::scm::{SELF, TIME};
+use crate::causal::scm::{SELF, TIME, WORLD};
 use crate::warehouse::{LEVEL_COL, RandomWorldSpec};
 
 /// Pseudo-node prefix for a link elasticity: `@link:<parent>` is "how often a row of `<parent>`
@@ -54,7 +54,7 @@ pub fn effects(spec: &RandomWorldSpec) -> Vec<Effect> {
         for node in &table.scm.nodes {
             for edge in &node.inputs {
                 let src = &edge.source;
-                if src.scope == TIME {
+                if src.scope == TIME || src.scope == WORLD {
                     continue;
                 }
                 let cause_table = if src.scope == SELF { &table.name } else { &src.scope };
