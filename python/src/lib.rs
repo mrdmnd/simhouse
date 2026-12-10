@@ -1,4 +1,4 @@
-//! PyO3 native extension (`simhouse._simhouse`) exposing `World`, `Snapshot`, and `generate`.
+//! PyO3 native extension (`simhouse._simhouse`) exposing `World` and `Snapshot`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,7 +11,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use serde_json::json;
 
-use simhouse::generate::{GenerateOptions, default_start, generate as rust_generate};
 use simhouse::store::event::{Event, Op};
 use simhouse::store::result::{Latents, SimulationResult};
 use simhouse::store::schema::Schema;
@@ -297,47 +296,9 @@ impl PySnapshot {
     }
 }
 
-/// Generate a synthetic relational warehouse world in memory.
-#[pyfunction]
-#[pyo3(signature = (seed = 1, tables = None, days = 180.0, start = None))]
-fn generate(
-    py: Python<'_>,
-    seed: u64,
-    tables: Option<usize>,
-    days: f64,
-    start: Option<&str>,
-) -> PyResult<PyWorld> {
-    let start_ts = match start {
-        Some(iso) => Ts::parse(iso).map_err(to_py_err)?,
-        None => default_start(),
-    };
-    let result = py
-        .detach(|| {
-            let opts =
-                GenerateOptions { n_tables: tables, start: start_ts, days, ..GenerateOptions::default() };
-            rust_generate(seed, &opts)
-        })
-        .map_err(to_py_err)?;
-
-    Ok(PyWorld {
-        inner: Arc::new(WorldData {
-            generator: result.generator,
-            seed: result.seed,
-            domain: result.schema.domain.clone(),
-            start: result.start,
-            end: result.end,
-            schema: result.schema,
-            events: result.events,
-            config: result.config,
-            latents: result.latents,
-        }),
-    })
-}
-
 #[pymodule]
 fn _simhouse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWorld>()?;
     m.add_class::<PySnapshot>()?;
-    m.add_function(wrap_pyfunction!(generate, m)?)?;
     Ok(())
 }

@@ -12,15 +12,13 @@ from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from simhouse_browser.backend import (
-    NARRATIVE_MODES,
     ClockMode,
     DiffFilter,
     EventScope,
-    NarrativeMode,
     SimhouseBrowser,
     SimhouseBrowserError,
     find_simhouse_command,
@@ -92,7 +90,6 @@ class SimhouseServerState:
         days: float = 180.0,
         tables: int | None = None,
         llm_model: str | None = None,
-        narrative: NarrativeMode = "off",
         start: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -101,7 +98,6 @@ class SimhouseServerState:
                 days=days,
                 tables=tables,
                 llm_model=llm_model,
-                narrative=narrative,
                 start=start,
             )
             self._init_error = None
@@ -516,12 +512,6 @@ def _make_handler(state: SimhouseServerState) -> type[BaseHTTPRequestHandler]:
                     tables = int(tables_raw) if tables_raw not in (None, "") else None
                     model_raw = body.get("llm_model")
                     llm_model = str(model_raw).strip() if model_raw else None
-                    narrative_raw = str(body.get("narrative") or "off")
-                    if narrative_raw not in NARRATIVE_MODES:
-                        expected = ", ".join(NARRATIVE_MODES)
-                        raise SimhouseBrowserError(
-                            f"Invalid narrative {narrative_raw!r}; expected one of {expected}"
-                        )
                     start_raw = body.get("start")
                     start = str(start_raw).strip() if start_raw else None
                     res = state.generate(
@@ -529,7 +519,6 @@ def _make_handler(state: SimhouseServerState) -> type[BaseHTTPRequestHandler]:
                         days=days,
                         tables=tables,
                         llm_model=llm_model,
-                        narrative=narrative_raw,
                         start=start,
                     )
                     self._send_json(HTTPStatus.OK, res)
@@ -646,12 +635,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=None,
         help="OpenRouter model slug for naming and planned narrative",
     )
-    parser.add_argument(
-        "--narrative",
-        choices=NARRATIVE_MODES,
-        default="off",
-        help="Narrative distribution-shift mode for --generate (default: off)",
-    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8766, help="Bind port (default: 8766)")
     parser.add_argument(
@@ -667,7 +650,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(
             f"Generating world (seed={args.seed}, days={args.days}"
             + (f", tables={args.tables}" if args.tables is not None else "")
-            + (f", narrative={args.narrative}" if args.narrative != "off" else "")
             + (f", llm_model={args.llm_model}" if args.llm_model else "")
             + ")..."
         )
@@ -676,7 +658,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             days=args.days,
             tables=args.tables,
             llm_model=args.llm_model,
-            narrative=cast(NarrativeMode, args.narrative),
             start=args.start,
         )
 

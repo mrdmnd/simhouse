@@ -1,6 +1,6 @@
 """Evaluation-task catalog for the simhouse browser.
 
-Reads the files `simhouse propose / audit / calibrate` write under `<world>/evals/` and presents
+Reads the files `simhouse evalgen` writes under `<world>/evals/` and presents
 them as two normalized task lists:
 
 - **Forecast** (Track 1) tasks, from `evals/forecast/proposals.json`. Both the older
@@ -180,7 +180,7 @@ def run_forecast_label_at(
 ) -> JsonObject:
     """Realized labels for one forecast task at one anchor.
 
-    Two layouts are supported, mirroring the file formats `simhouse propose` writes:
+    Two layouts are supported, mirroring the file formats `simhouse evalgen` writes:
 
     - **Template** (`cohort_sql=None`): `label_sql` is an anchor-parameterized query that builds its
       own cohort from history `<= timestamps.timestamp` and counts realized events in the window.

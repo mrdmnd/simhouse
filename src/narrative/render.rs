@@ -8,7 +8,10 @@ use crate::causal::scm::SELF;
 use crate::naming::dictionary::NameMap;
 use crate::warehouse::{RandomWorldSpec, STATUS_COL};
 
-use super::{IngestOp, Intervention, LifecycleOp, NamePrefix, NarrativeBeat, NarrativeTimeline, Selector};
+use super::{
+    IngestOp, Intervention, JoinOp, LifecycleOp, NarrativeBeat, NarrativeTimeline, Selector, WarehouseOp,
+    WorldOp,
+};
 
 impl Selector {
     fn to_public(&self, internal_t: &str, spec: &RandomWorldSpec, names: &NameMap) -> Selector {
@@ -43,10 +46,6 @@ impl LifecycleOp {
                     spread_days: *spread_days,
                 }
             }
-            LifecycleOp::BackfillTimestamp { column, lookback_days } => LifecycleOp::BackfillTimestamp {
-                column: names.column_name(internal_t, column).to_owned(),
-                lookback_days: *lookback_days,
-            },
             other => other.clone(),
         }
     }
@@ -74,24 +73,19 @@ impl IngestOp {
                 new_label: new_label.clone(),
             },
             IngestOp::DuplicateRow { rate } => IngestOp::DuplicateRow { rate: *rate },
-            IngestOp::ReversalRow { amount_col, reversal_status, rate } => IngestOp::ReversalRow {
-                amount_col: col(amount_col),
-                reversal_status: reversal_status.as_deref().map(|s| val(STATUS_COL, s)),
-                rate: *rate,
-            },
         }
     }
 }
 
-impl Intervention {
-    fn to_public(&self, spec: &RandomWorldSpec, names: &NameMap) -> Intervention {
+impl WorldOp {
+    fn to_public(&self, spec: &RandomWorldSpec, names: &NameMap) -> WorldOp {
         let tbl = |t: &str| names.table_name(t).to_owned();
         let col = |t: &str, c: &str| names.column_name(t, c).to_owned();
         let val = |t: &str, c: &str, v: &str| names.value_name(t, c, v).to_owned();
         let offsets = |t: &str, m: &BTreeMap<String, f64>| m.iter().map(|(k, &v)| (col(t, k), v)).collect();
 
         match self {
-            Intervention::ShiftEdge {
+            WorldOp::ShiftEdge {
                 table,
                 target_node,
                 source_scope,
@@ -106,7 +100,7 @@ impl Intervention {
                     .and_then(|t| spec.scope_table(t, source_scope))
                     .map_or(source_scope.as_str(), |st| st.name.as_str());
                 let scope_pub = if source_scope == SELF { SELF.to_owned() } else { tbl(src_t) };
-                Intervention::ShiftEdge {
+                WorldOp::ShiftEdge {
                     table: tbl(table),
                     target_node: col(table, target_node),
                     source_scope: scope_pub,
@@ -116,28 +110,27 @@ impl Intervention {
                     envelope: envelope.clone(),
                 }
             }
-            Intervention::ShiftNode { table, node, selector, delta_z, envelope } => Intervention::ShiftNode {
+            WorldOp::ShiftNode { table, node, selector, delta_z, envelope } => WorldOp::ShiftNode {
                 table: tbl(table),
                 node: col(table, node),
                 selector: selector.to_public(table, spec, names),
                 delta_z: *delta_z,
                 envelope: envelope.clone(),
             },
-            Intervention::ScaleRate { table, multiplier, envelope } => Intervention::ScaleRate {
+            WorldOp::ScaleRate { table, multiplier, envelope } => WorldOp::ScaleRate {
                 table: tbl(table),
                 multiplier: *multiplier,
                 envelope: envelope.clone(),
             },
-            Intervention::SpawnCohort {
+            WorldOp::SpawnCohort {
                 cohort_id,
                 table,
                 count,
                 pin_block,
                 node_offsets,
                 category_overrides,
-                name_prefix,
                 spread_days,
-            } => Intervention::SpawnCohort {
+            } => WorldOp::SpawnCohort {
                 cohort_id: cohort_id.clone(),
                 table: tbl(table),
                 count: *count,
@@ -147,19 +140,16 @@ impl Intervention {
                     .iter()
                     .map(|(k, v)| (col(table, k), val(table, k, v)))
                     .collect(),
-                name_prefix: name_prefix
-                    .as_ref()
-                    .map(|np| NamePrefix { column: col(table, &np.column), prefix: np.prefix.clone() }),
                 spread_days: *spread_days,
             },
-            Intervention::CohortActivity {
+            WorldOp::CohortActivity {
                 table,
                 source_cohort,
                 target_cohort,
                 extra_rows_per_day,
                 duration_days,
                 node_offsets,
-            } => Intervention::CohortActivity {
+            } => WorldOp::CohortActivity {
                 table: tbl(table),
                 source_cohort: source_cohort.clone(),
                 target_cohort: target_cohort.clone(),
@@ -167,42 +157,153 @@ impl Intervention {
                 duration_days: *duration_days,
                 node_offsets: offsets(table, node_offsets),
             },
-            Intervention::MassLifecycle { table, selector, action, fraction } => {
-                Intervention::MassLifecycle {
+            WorldOp::MassLifecycle { table, selector, action, fraction } => WorldOp::MassLifecycle {
+                table: tbl(table),
+                selector: selector.to_public(table, spec, names),
+                action: action.to_public(table, names),
+                fraction: *fraction,
+            },
+            WorldOp::ReversalBurst { table, duration_days, amount_col, reversal_status, rate } => {
+                WorldOp::ReversalBurst {
+                    table: tbl(table),
+                    duration_days: *duration_days,
+                    amount_col: col(table, amount_col),
+                    reversal_status: reversal_status.as_deref().map(|s| val(table, STATUS_COL, s)),
+                    rate: *rate,
+                }
+            }
+            WorldOp::PerturbEntities { table, selector, node_offsets, fraction } => {
+                WorldOp::PerturbEntities {
                     table: tbl(table),
                     selector: selector.to_public(table, spec, names),
-                    action: action.to_public(table, names),
+                    node_offsets: offsets(table, node_offsets),
                     fraction: *fraction,
                 }
             }
-            Intervention::IngestIncident { table, duration_days, op } => Intervention::IngestIncident {
+            WorldOp::ShiftLinking { child_table, fk_column, delta_stay_top, delta_stay_sub, envelope } => {
+                WorldOp::ShiftLinking {
+                    child_table: tbl(child_table),
+                    fk_column: col(child_table, fk_column),
+                    delta_stay_top: *delta_stay_top,
+                    delta_stay_sub: *delta_stay_sub,
+                    envelope: envelope.clone(),
+                }
+            }
+        }
+    }
+}
+
+impl WarehouseOp {
+    fn to_public(&self, spec: &RandomWorldSpec, names: &NameMap) -> WarehouseOp {
+        let tbl = |t: &str| names.table_name(t).to_owned();
+        let col = |t: &str, c: &str| names.column_name(t, c).to_owned();
+        let val = |t: &str, c: &str, v: &str| names.value_name(t, c, v).to_owned();
+        let offsets = |t: &str, m: &BTreeMap<String, f64>| m.iter().map(|(k, &v)| (col(t, k), v)).collect();
+
+        match self {
+            WarehouseOp::IngestIncident { table, duration_days, op } => WarehouseOp::IngestIncident {
                 table: tbl(table),
                 duration_days: *duration_days,
                 op: op.to_public(table, names),
             },
-            Intervention::LaunchTable { table, seed_rows } => {
-                Intervention::LaunchTable { table: tbl(table), seed_rows: *seed_rows }
+            WarehouseOp::ChurnDim { table, selector, updates_per_entity, duration_days, fraction } => {
+                WarehouseOp::ChurnDim {
+                    table: tbl(table),
+                    selector: selector.to_public(table, spec, names),
+                    updates_per_entity: *updates_per_entity,
+                    duration_days: *duration_days,
+                    fraction: *fraction,
+                }
             }
-            Intervention::DeprecateTable { table, drop, drop_after_days } => Intervention::DeprecateTable {
+            WarehouseOp::BackfillTimestamp { table, column, lookback_days, fraction } => {
+                WarehouseOp::BackfillTimestamp {
+                    table: tbl(table),
+                    column: col(table, column),
+                    lookback_days: *lookback_days,
+                    fraction: *fraction,
+                }
+            }
+            WarehouseOp::LeakTestAccounts {
+                cohort_id,
+                table,
+                count,
+                column,
+                prefix,
+                pin_block,
+                node_offsets,
+                category_overrides,
+                spread_days,
+            } => WarehouseOp::LeakTestAccounts {
+                cohort_id: cohort_id.clone(),
+                table: tbl(table),
+                count: *count,
+                column: col(table, column),
+                prefix: prefix.clone(),
+                pin_block: *pin_block,
+                node_offsets: offsets(table, node_offsets),
+                category_overrides: category_overrides
+                    .iter()
+                    .map(|(k, v)| (col(table, k), val(table, k, v)))
+                    .collect(),
+                spread_days: *spread_days,
+            },
+            WarehouseOp::JoinIncident { child_table, fk_column, duration_days, op } => {
+                let parent_t = spec
+                    .table(child_table)
+                    .ok()
+                    .and_then(|t| t.links.iter().find(|l| l.column_name() == *fk_column))
+                    .map_or(child_table.as_str(), |l| l.parent.as_str());
+                let pub_op = match op {
+                    JoinOp::OrphanFk { rate } => JoinOp::OrphanFk { rate: *rate },
+                    JoinOp::HardDeleteParent { selector, fraction } => JoinOp::HardDeleteParent {
+                        selector: selector.to_public(parent_t, spec, names),
+                        fraction: *fraction,
+                    },
+                    JoinOp::InactiveParentActivity { rate } => {
+                        JoinOp::InactiveParentActivity { rate: *rate }
+                    }
+                };
+                WarehouseOp::JoinIncident {
+                    child_table: tbl(child_table),
+                    fk_column: col(child_table, fk_column),
+                    duration_days: *duration_days,
+                    op: pub_op,
+                }
+            }
+            WarehouseOp::LaunchTable { table, seed_rows } => {
+                WarehouseOp::LaunchTable { table: tbl(table), seed_rows: *seed_rows }
+            }
+            WarehouseOp::DeprecateTable { table, drop, drop_after_days } => WarehouseOp::DeprecateTable {
                 table: tbl(table),
                 drop: *drop,
                 drop_after_days: *drop_after_days,
             },
-            Intervention::MigrateTable {
+            WarehouseOp::MigrateTable {
                 from_table,
                 to_table,
                 overlap_days,
+                dual_write_dup_rate,
                 drop_old,
                 drop_after_days,
                 seed_rows,
-            } => Intervention::MigrateTable {
+            } => WarehouseOp::MigrateTable {
                 from_table: tbl(from_table),
                 to_table: tbl(to_table),
                 overlap_days: *overlap_days,
+                dual_write_dup_rate: *dual_write_dup_rate,
                 drop_old: *drop_old,
                 drop_after_days: *drop_after_days,
                 seed_rows: *seed_rows,
             },
+        }
+    }
+}
+
+impl Intervention {
+    fn to_public(&self, spec: &RandomWorldSpec, names: &NameMap) -> Intervention {
+        match self {
+            Intervention::World(op) => Intervention::World(op.to_public(spec, names)),
+            Intervention::Warehouse(op) => Intervention::Warehouse(op.to_public(spec, names)),
         }
     }
 }

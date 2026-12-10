@@ -175,7 +175,7 @@ impl EntityRow {
         row
     }
 
-    fn recompute_behaviors(&mut self, layout: &Layout, params: &RandomParams) {
+    pub(super) fn recompute_behaviors(&mut self, layout: &Layout, params: &RandomParams) {
         self.propensity = sigmoid(0.5 + 1.5 * layout.propensity.map_or(0.0, |i| self.values[i])).max(0.05);
         self.hazard =
             params.deactivations_per_year * (0.8 * layout.hazard.map_or(0.0, |i| self.values[i])).exp();
@@ -379,6 +379,7 @@ impl RandomSimulator {
                 if self.pools[t].contains(row_id) {
                     self.pools[t].remove(row_id)?;
                 }
+                self.narrative.tables[t].world.inactive_entities.push(row_id);
                 Ok(())
             }
             Action::LevelChange(t, entity_key) => self.on_level_change(t, entity_key),
@@ -452,7 +453,7 @@ impl RandomSimulator {
     pub(super) fn schedule_arrival(&mut self, t: usize) -> Result<()> {
         let table = &self.spec.tables[t];
         let (pattern, base, start) = (&table.rate_pattern, table.rows_per_day, self.start);
-        let scales = &self.narrative.tables[t].rate_scales;
+        let scales = &self.narrative.tables[t].world.rate_scales;
         let epoch = self.rate_epoch[t];
         let when = if scales.is_empty() {
             next_arrival(
@@ -532,8 +533,11 @@ impl RandomSimulator {
         self.apply_column_change(t, row_id, status_col, Value::from("inactive"), effective, has_ann)?;
         if let Some(at) = effective.filter(|_| has_ann) {
             self.engine.schedule(at, Action::Retire(t, entity_key))?;
-        } else if self.pools[t].contains(row_id) {
-            self.pools[t].remove(row_id)?;
+        } else {
+            if self.pools[t].contains(row_id) {
+                self.pools[t].remove(row_id)?;
+            }
+            self.narrative.tables[t].world.inactive_entities.push(row_id);
         }
         Ok(())
     }
@@ -568,11 +572,13 @@ impl RandomSimulator {
 
     // ---- row creation -------------------------------------------------------------------------
 
+    pub(super) fn sample_block(&mut self, t: usize) -> BlockPath {
+        let table = &self.spec.tables[t];
+        (self.rng.weighted(&table.top_weights), self.rng.weighted(&table.sub_weights))
+    }
+
     pub(super) fn create(&mut self, t: usize, lag: Span) -> Result<Option<i64>> {
-        let home: BlockPath = {
-            let table = &self.spec.tables[t];
-            (self.rng.weighted(&table.top_weights), self.rng.weighted(&table.sub_weights))
-        };
+        let home = self.sample_block(t);
         let Some(parents) = self.pick_parents(t, home, &[]) else {
             return Ok(None);
         };
@@ -587,16 +593,17 @@ impl RandomSimulator {
         home: BlockPath,
         forced_parents: &[(usize, usize, i64)],
     ) -> Option<Vec<Option<(usize, i64)>>> {
-        let table = &self.spec.tables[t];
-        let layout = &self.layouts[t];
         let days = self.engine.now().days_since(self.start);
         let mut anchor = home;
-        let mut parents: Vec<Option<(usize, i64)>> = Vec::with_capacity(table.links.len());
+        let n_links = self.spec.tables[t].links.len();
+        let mut parents: Vec<Option<(usize, i64)>> = Vec::with_capacity(n_links);
         let mut has_anchor = false;
-        for (link_idx, (link, &p)) in table.links.iter().zip(&layout.parents).enumerate() {
+        for link_idx in 0..n_links {
+            let p = self.layouts[t].parents[link_idx];
             if let Some(&(_, fp, frow)) = forced_parents.iter().find(|&&(li, _, _)| li == link_idx) {
+                let self_ref = self.spec.tables[t].links[link_idx].self_ref;
                 if !has_anchor
-                    && !link.self_ref
+                    && !self_ref
                     && let Some(&bp) = self.paths[fp].get(&frow)
                 {
                     anchor = bp;
@@ -605,14 +612,32 @@ impl RandomSimulator {
                 parents.push(Some((fp, frow)));
                 continue;
             }
-            if link.null_prob > 0.0 && self.rng.random() < link.null_prob {
+            let (null_prob, self_ref, base_stay_top, base_stay_sub) = {
+                let link = &self.spec.tables[t].links[link_idx];
+                (link.null_prob, link.self_ref, link.stay_top, link.stay_sub)
+            };
+            if null_prob > 0.0 && self.rng.random() < null_prob {
                 parents.push(None);
                 continue;
             }
-            if link.self_ref && self.pools[p].is_empty() {
+            if let Some(inactive_row) = self.maybe_pick_inactive_parent(t, link_idx, p, days) {
+                if !has_anchor
+                    && !self_ref
+                    && let Some(&bp) = self.paths[p].get(&inactive_row)
+                {
+                    anchor = bp;
+                    has_anchor = true;
+                }
+                parents.push(Some((p, inactive_row)));
+                continue;
+            }
+            if self_ref && self.pools[p].is_empty() {
                 parents.push(None);
                 continue;
             }
+            let (eff_stay_top, eff_stay_sub) =
+                self.effective_link_homophily(t, link_idx, base_stay_top, base_stay_sub, days);
+            let link = &self.spec.tables[t].links[link_idx];
             let target =
                 (link.top_map[anchor.0 % link.top_map.len()], link.sub_map[anchor.1 % link.sub_map.len()]);
             let entities = &self.entities[p];
@@ -620,10 +645,10 @@ impl RandomSimulator {
             let is_one_to_one = link.cardinality == LinkCardinality::OneToOne;
             let row_to_key = &self.row_to_key[p];
             let (engine, level_col) = (&self.engine, self.layouts[p].level);
-            let node_shifts = &self.narrative.tables[p].node_shifts;
+            let node_shifts = &self.narrative.tables[p].world.node_shifts;
             let has_prop_shift = node_shifts.iter().any(|s| s.node_name == PROPENSITY);
             let paths_p = &self.paths[p];
-            let entity_cohorts_p = &self.narrative.tables[p].entity_cohorts;
+            let entity_cohorts_p = &self.narrative.tables[p].world.entity_cohorts;
             let level_node_p = self.layouts[p].level_node;
             let schema_p = &self.engine.schema().tables[p];
             let accept = |row: i64| {
@@ -658,19 +683,19 @@ impl RandomSimulator {
             let chosen = self.pools[p].choose(
                 &mut self.rng,
                 target,
-                link.stay_top,
-                link.stay_sub,
+                eff_stay_top,
+                eff_stay_sub,
                 accept,
                 LINK_ATTEMPTS,
             );
             let Some(chosen) = chosen else {
-                if link.null_prob > 0.0 || link.self_ref {
+                if null_prob > 0.0 || self_ref {
                     parents.push(None);
                     continue;
                 }
                 return None;
             };
-            if !has_anchor && !link.self_ref {
+            if !has_anchor && !self_ref {
                 anchor = self.paths[p][&chosen];
                 has_anchor = true;
             }
@@ -700,10 +725,10 @@ impl RandomSimulator {
         }
         for &(p, prow) in parents.iter().flatten() {
             let ek = self.entity_key_of(p, prow);
-            if let Some(set) = self.narrative.tables[p].entity_cohorts.get(&ek) {
+            if let Some(set) = self.narrative.tables[p].world.entity_cohorts.get(&ek) {
                 inherited_cohorts.extend(set.iter().cloned());
             }
-            if let Some(set) = self.narrative.tables[p].row_cohorts.get(&prow) {
+            if let Some(set) = self.narrative.tables[p].world.row_cohorts.get(&prow) {
                 inherited_cohorts.extend(set.iter().cloned());
             }
         }
@@ -725,8 +750,8 @@ impl RandomSimulator {
             entities[p][&row].values[node_i]
         };
 
-        let has_narrative_scm = !self.narrative.tables[t].edge_shifts.is_empty()
-            || !self.narrative.tables[t].node_shifts.is_empty()
+        let has_narrative_scm = !self.narrative.tables[t].world.edge_shifts.is_empty()
+            || !self.narrative.tables[t].world.node_shifts.is_empty()
             || overrides.node_offsets.is_some();
 
         let values = if has_narrative_scm {
@@ -768,8 +793,8 @@ impl RandomSimulator {
                 })
             };
 
-            let edge_shifts = &self.narrative.tables[t].edge_shifts;
-            let node_shifts = &self.narrative.tables[t].node_shifts;
+            let edge_shifts = &self.narrative.tables[t].world.edge_shifts;
+            let node_shifts = &self.narrative.tables[t].world.node_shifts;
             table.scm.evaluate_with(
                 &mut self.rng,
                 external,
@@ -882,12 +907,16 @@ impl RandomSimulator {
 
         let dup_row = self.should_duplicate_row(t, days).then(|| row.clone());
         let rev_row = self.maybe_reversal_row(t, days, &row);
+        let mirror_row = (!self.narrative.tables[t].warehouse.dual_writes.is_empty()).then(|| row.clone());
         let row_id = self.engine.insert(t, row, lag)?;
         if let Some(dup) = dup_row {
             let _ = self.engine.insert(t, dup, lag)?;
         }
         if let Some(rev) = rev_row {
             let _ = self.engine.insert(t, rev, lag)?;
+        }
+        if let Some(mirrored) = mirror_row {
+            self.maybe_dual_write_mirror(t, days, &mirrored, parents, lag)?;
         }
         let entity_key = if let Some(key) = assigned_key {
             self.current_version[t].insert(key, row_id);
@@ -898,9 +927,14 @@ impl RandomSimulator {
         };
         if !inherited_cohorts.is_empty() {
             if let Some(cid) = overrides.cohort_id {
-                self.narrative.tables[t].entity_cohorts.entry(entity_key).or_default().insert(cid.to_owned());
+                self.narrative.tables[t]
+                    .world
+                    .entity_cohorts
+                    .entry(entity_key)
+                    .or_default()
+                    .insert(cid.to_owned());
             }
-            self.narrative.tables[t].row_cohorts.entry(row_id).or_default().extend(inherited_cohorts);
+            self.narrative.tables[t].world.row_cohorts.entry(row_id).or_default().extend(inherited_cohorts);
         }
 
         let table = &self.spec.tables[t];

@@ -91,8 +91,9 @@ fn sql_error(err: impl std::fmt::Display) -> Error {
     Error::EvalGen(format!("SQL error: {err}"))
 }
 
-/// Read-only in-process `DuckDB` [`SqlExecutor`]. The connection (and its parquet views) is reused
-/// until the latest snapshot changes.
+/// Read-only in-process `DuckDB` [`SqlExecutor`]. The connection (with snapshot tables
+/// materialized in memory and external access locked off) is reused until the latest snapshot
+/// changes.
 #[derive(Default)]
 pub struct DuckDbExecutor {
     mounted: Mutex<Option<(SnapshotKey, duckdb::Connection)>>,
@@ -124,8 +125,9 @@ impl SqlExecutor for DuckDbExecutor {
     }
 }
 
-/// Fresh in-memory connection exposing `latest`'s parquet tables as bare-name views in `main`
-/// plus `timestamps(timestamp)` holding its `as_of`.
+/// Fresh in-memory connection with `latest`'s parquet tables materialized into `main` plus
+/// `timestamps(timestamp)` holding its `as_of`, then locked down with `enable_external_access =
+/// false` and `lock_configuration = true` so agent SQL cannot read outside the mounted snapshot.
 fn mount_latest_snapshot(latest: Option<&SnapshotMount>) -> Result<duckdb::Connection> {
     let conn = duckdb::Connection::open_in_memory().map_err(sql_error)?;
     let mut ddl = "SET TimeZone = 'UTC';\n".to_owned();
@@ -139,7 +141,7 @@ fn mount_latest_snapshot(latest: Option<&SnapshotMount>) -> Result<duckdb::Conne
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let _ = writeln!(
                 ddl,
-                "CREATE VIEW main.{} AS SELECT * FROM read_parquet({});",
+                "CREATE TABLE main.{} AS SELECT * FROM read_parquet({});",
                 quote_ident(&stem),
                 quote_literal(&path.to_string_lossy())
             );
@@ -150,6 +152,8 @@ fn mount_latest_snapshot(latest: Option<&SnapshotMount>) -> Result<duckdb::Conne
             quote_literal(&latest.as_of.to_iso())
         );
     }
+    ddl.push_str("SET enable_external_access = false;\n");
+    ddl.push_str("SET lock_configuration = true;\n");
     conn.execute_batch(&ddl).map_err(sql_error)?;
     Ok(conn)
 }

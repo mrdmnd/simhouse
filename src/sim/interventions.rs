@@ -1,5 +1,8 @@
-//! Narrative execution inside [`RandomSimulator`]: dynamic SCM shifts, rate scaling, cohorts &
-//! activity bursts, bulk lifecycle/restatements, plumbing incidents, and schema evolution.
+//! Narrative execution inside [`RandomSimulator`], split into:
+//! - **World DGP modifiers** ([`WorldTableState`]): dynamic SCM shifts, rate scaling, cohorts &
+//!   activity bursts, bulk domain lifecycle/restatements, and refund/reversal bursts.
+//! - **Warehouse management pipeline** ([`WarehouseTableState`]): ETL/ingestion incidents, SCD-2
+//!   dimension churn, timestamp backfills, QA test-account leaks, and schema evolution.
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,14 +10,15 @@ use crate::causal::readout::round_to;
 use crate::causal::scm::Source;
 use crate::error::{Result, invalid};
 use crate::narrative::{
-    Envelope, IngestOp, Intervention, LifecycleOp, NarrativeBeat, NarrativeStats, NarrativeTimeline, Selector,
+    Envelope, IngestOp, Intervention, JoinOp, LifecycleOp, NarrativeBeat, NarrativeStats,
+    NarrativeTimeline, Selector, WarehouseOp, WorldOp,
 };
 use crate::store::schema::{ColumnType, Table, TableLifecycle, Value};
 use crate::time::{Span, Ts};
+use crate::warehouse::Role;
 use crate::warehouse::graphs::BlockPath;
 
 use super::simulator::{Action, RandomSimulator, RowOverrides};
-use crate::warehouse::Role;
 
 #[derive(Clone, Debug)]
 pub(super) struct ActiveEdgeShift {
@@ -43,7 +47,30 @@ pub(super) struct ActiveRateScale {
     pub(super) envelope: Envelope,
 }
 
-/// Time-bounded (`[start_day, end_day)`) or open-ended (`[start_day, ∞)`) operational modifier.
+#[derive(Clone, Debug)]
+pub(super) struct ActiveLinkShift {
+    pub(super) start_day: f64,
+    pub(super) link_idx: usize,
+    pub(super) delta_stay_top: f64,
+    pub(super) delta_stay_sub: f64,
+    pub(super) envelope: Envelope,
+}
+
+/// Warehouse rule attaching arriving child rows to inactive parent entities.
+#[derive(Clone, Debug)]
+pub(super) struct InactiveParentRule {
+    pub(super) link_idx: usize,
+    pub(super) rate: f64,
+}
+
+/// Warehouse rule mirroring newly inserted `to_table` rows into `from_table` during a migration overlap.
+#[derive(Clone, Debug)]
+pub(super) struct DualWriteMirror {
+    pub(super) from_table: usize,
+    pub(super) rate: f64,
+}
+
+/// Time-bounded (`[start_day, end_day)`) or open-ended (`[start_day, ∞)`) modifier.
 #[derive(Clone, Debug)]
 pub(super) struct Windowed<T> {
     pub(super) start_day: f64,
@@ -65,44 +92,26 @@ impl<T> Windowed<T> {
     }
 }
 
-/// Unified row-level operational / data-quality mutation inside a [`Windowed`] span.
+/// Domain-level refund / credit-memo reversal burst rule.
+#[derive(Clone, Debug)]
+pub(super) struct ReversalRule {
+    pub(super) amount_col_idx: usize,
+    pub(super) status_col_idx: Option<usize>,
+    pub(super) reversal_status: Option<String>,
+    pub(super) rate: f64,
+}
+
+/// Row-level warehouse / ETL data-quality mutation inside a [`Windowed`] span.
 #[derive(Clone, Debug)]
 pub(super) enum RowIncident {
-    ExtraLag {
-        mean_days: f64,
-    },
-    Duplicate {
-        rate: f64,
-    },
-    NullSpike {
-        col_idx: usize,
-        prob: f64,
-    },
-    ScaleValue {
-        col_idx: usize,
-        digits: i32,
-        mult: f64,
-    },
-    SentinelNull {
-        col_idx: usize,
-        sentinel: f64,
-        prob: f64,
-    },
-    TzOffset {
-        col_idx: usize,
-        offset_days: f64,
-    },
-    CatRename {
-        col_idx: usize,
-        old_label: String,
-        new_label: String,
-    },
-    Reversal {
-        amount_col_idx: usize,
-        status_col_idx: Option<usize>,
-        reversal_status: Option<String>,
-        rate: f64,
-    },
+    ExtraLag { mean_days: f64 },
+    Duplicate { rate: f64 },
+    NullSpike { col_idx: usize, prob: f64 },
+    ScaleValue { col_idx: usize, digits: i32, mult: f64 },
+    SentinelNull { col_idx: usize, sentinel: f64, prob: f64 },
+    TzOffset { col_idx: usize, offset_days: f64 },
+    CatRename { col_idx: usize, old_label: String, new_label: String },
+    OrphanFk { col_idx: usize, rate: f64 },
 }
 
 #[derive(Clone, Debug)]
@@ -113,9 +122,9 @@ pub(super) struct CohortRecord {
     pub(super) entity_keys: Vec<i64>,
 }
 
-/// Per-table narrative runtime state (`[table]`).
+/// Outside-world DGP modifiers active on one table.
 #[derive(Clone, Debug, Default)]
-pub(super) struct TableNarrative {
+pub(super) struct WorldTableState {
     /// `entity_key -> set of cohort_ids` for live entity selector matching.
     pub(super) entity_cohorts: HashMap<i64, HashSet<String>>,
     /// `row_id -> set of cohort_ids` for child/activity selector matching.
@@ -123,7 +132,25 @@ pub(super) struct TableNarrative {
     pub(super) edge_shifts: Vec<ActiveEdgeShift>,
     pub(super) node_shifts: Vec<ActiveNodeShift>,
     pub(super) rate_scales: Vec<ActiveRateScale>,
+    pub(super) link_shifts: Vec<ActiveLinkShift>,
+    pub(super) reversals: Vec<Windowed<ReversalRule>>,
+    /// Retired/inactive entity `row_id`s on this table (for `InactiveParentActivity`).
+    pub(super) inactive_entities: Vec<i64>,
+}
+
+/// Warehouse management / ETL pipeline modifiers active on one table.
+#[derive(Clone, Debug, Default)]
+pub(super) struct WarehouseTableState {
     pub(super) incidents: Vec<Windowed<RowIncident>>,
+    pub(super) inactive_parent_links: Vec<Windowed<InactiveParentRule>>,
+    pub(super) dual_writes: Vec<Windowed<DualWriteMirror>>,
+}
+
+/// Per-table narrative runtime state (`[table]`), demarcated into world vs. warehouse state.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TableNarrative {
+    pub(super) world: WorldTableState,
+    pub(super) warehouse: WarehouseTableState,
 }
 
 /// Consolidated runtime narrative state owned by [`RandomSimulator`].
@@ -222,9 +249,9 @@ impl RandomSimulator {
         let mut rate_tables = Vec::new();
         for iv in &beat.interventions {
             match iv {
-                Intervention::ScaleRate { table, multiplier, envelope } => {
+                Intervention::World(WorldOp::ScaleRate { table, multiplier, envelope }) => {
                     if let Ok(t) = self.spec.table_index(table) {
-                        self.narrative.tables[t].rate_scales.push(ActiveRateScale {
+                        self.narrative.tables[t].world.rate_scales.push(ActiveRateScale {
                             start_day: beat.day,
                             multiplier: *multiplier,
                             envelope: envelope.clone(),
@@ -232,16 +259,21 @@ impl RandomSimulator {
                         rate_tables.push(t);
                     }
                 }
-                Intervention::LaunchTable { table, .. } => {
+                Intervention::Warehouse(WarehouseOp::LaunchTable { table, .. }) => {
                     self.mark_dormant(table, at, "LaunchTable")?;
                 }
-                Intervention::MigrateTable { from_table, to_table, overlap_days, .. } => {
+                Intervention::Warehouse(WarehouseOp::MigrateTable {
+                    from_table,
+                    to_table,
+                    overlap_days,
+                    ..
+                }) => {
                     self.mark_dormant(to_table, at, "MigrateTable target")?;
                     if *overlap_days > 0.0
                         && let Ok(from_t) = self.spec.table_index(from_table)
                         && self.spec.tables[from_t].rows_per_day > 0.0
                     {
-                        self.narrative.tables[from_t].rate_scales.push(ActiveRateScale {
+                        self.narrative.tables[from_t].world.rate_scales.push(ActiveRateScale {
                             start_day: beat.day,
                             multiplier: 0.35,
                             envelope: Envelope::Ramp {
@@ -285,7 +317,7 @@ impl RandomSimulator {
     }
 
     pub(super) fn plumbing_extra_lag(&mut self, t: usize) -> Span {
-        let incidents = &self.narrative.tables[t].incidents;
+        let incidents = &self.narrative.tables[t].warehouse.incidents;
         if incidents.is_empty() {
             return Span::ZERO;
         }
@@ -305,7 +337,7 @@ impl RandomSimulator {
         if self.is_referenced[t] {
             return false;
         }
-        for inc in &self.narrative.tables[t].incidents {
+        for inc in &self.narrative.tables[t].warehouse.incidents {
             if inc.contains_half_open(days)
                 && let RowIncident::Duplicate { rate } = inc.inner
                 && self.narrative_rng.random() < rate
@@ -321,13 +353,13 @@ impl RandomSimulator {
             return None;
         }
         let mut matched: Option<(usize, Option<usize>, Option<String>)> = None;
-        for inc in &self.narrative.tables[t].incidents {
-            if inc.contains_half_open(days)
-                && let RowIncident::Reversal { amount_col_idx, status_col_idx, reversal_status, rate } =
-                    &inc.inner
-                && self.narrative_rng.random() < *rate
-            {
-                matched = Some((*amount_col_idx, *status_col_idx, reversal_status.clone()));
+        for rev in &self.narrative.tables[t].world.reversals {
+            if rev.contains_half_open(days) && self.narrative_rng.random() < rev.inner.rate {
+                matched = Some((
+                    rev.inner.amount_col_idx,
+                    rev.inner.status_col_idx,
+                    rev.inner.reversal_status.clone(),
+                ));
                 break;
             }
         }
@@ -345,14 +377,12 @@ impl RandomSimulator {
     }
 
     pub(super) fn apply_plumbing_to_row(&mut self, t: usize, days: f64, row: &mut [Value]) {
-        for inc in &self.narrative.tables[t].incidents {
+        for inc in &self.narrative.tables[t].warehouse.incidents {
             if !inc.contains_half_open(days) {
                 continue;
             }
             match &inc.inner {
-                RowIncident::ExtraLag { .. }
-                | RowIncident::Duplicate { .. }
-                | RowIncident::Reversal { .. } => {}
+                RowIncident::ExtraLag { .. } | RowIncident::Duplicate { .. } => {}
                 &RowIncident::NullSpike { col_idx, prob } => {
                     if prob > 0.0 && self.narrative_rng.random() < prob {
                         row[col_idx] = Value::Null;
@@ -395,15 +425,156 @@ impl RandomSimulator {
                         row[*col_idx] = Value::Str(new_label.clone());
                     }
                 }
+                &RowIncident::OrphanFk { col_idx, rate } => {
+                    if rate > 0.0 && self.narrative_rng.random() < rate {
+                        row[col_idx] = Value::Int(-1);
+                    }
+                }
             }
         }
+    }
+
+    pub(super) fn effective_link_homophily(
+        &self,
+        t: usize,
+        link_idx: usize,
+        base_top: f64,
+        base_sub: f64,
+        days: f64,
+    ) -> (f64, f64) {
+        let shifts = &self.narrative.tables[t].world.link_shifts;
+        if shifts.is_empty() {
+            return (base_top, base_sub);
+        }
+        let (mut dt, mut ds) = (0.0, 0.0);
+        for sh in shifts {
+            if sh.link_idx != link_idx {
+                continue;
+            }
+            let w = sh.envelope.weight(days - sh.start_day);
+            if w > 0.0 {
+                dt += sh.delta_stay_top * w;
+                ds += sh.delta_stay_sub * w;
+            }
+        }
+        ((base_top + dt).clamp(0.0, 1.0), (base_sub + ds).clamp(0.0, 1.0))
+    }
+
+    pub(super) fn maybe_pick_inactive_parent(
+        &mut self,
+        child_t: usize,
+        link_idx: usize,
+        parent_t: usize,
+        days: f64,
+    ) -> Option<i64> {
+        let mut fired = false;
+        for rule in &self.narrative.tables[child_t].warehouse.inactive_parent_links {
+            if rule.inner.link_idx == link_idx
+                && rule.contains_half_open(days)
+                && self.narrative_rng.random() < rule.inner.rate
+            {
+                fired = true;
+                break;
+            }
+        }
+        if !fired {
+            return None;
+        }
+        let candidates: Vec<i64> = self.narrative.tables[parent_t]
+            .world
+            .inactive_entities
+            .iter()
+            .copied()
+            .filter(|&rid| self.engine.get(parent_t, rid).is_some() && self.entities[parent_t].contains_key(&rid))
+            .collect();
+        (!candidates.is_empty()).then(|| *self.narrative_rng.pick(&candidates))
+    }
+
+    pub(super) fn maybe_dual_write_mirror(
+        &mut self,
+        to_t: usize,
+        days: f64,
+        to_row: &[Value],
+        to_parents: &[Option<(usize, i64)>],
+        lag: Span,
+    ) -> Result<()> {
+        if self.narrative.tables[to_t].warehouse.dual_writes.is_empty() {
+            return Ok(());
+        }
+        let mut targets: Vec<usize> = Vec::new();
+        for dw in &self.narrative.tables[to_t].warehouse.dual_writes {
+            if dw.contains_half_open(days) && self.narrative_rng.random() < dw.inner.rate {
+                targets.push(dw.inner.from_table);
+            }
+        }
+        let now = self.engine.now();
+        for from_t in targets {
+            if !self.table_lifecycle[from_t].accepts_new_rows() {
+                continue;
+            }
+            let from_schema = self.engine.schema().tables[from_t].clone();
+            let to_schema = self.engine.schema().tables[to_t].clone();
+            let from_layout = self.layouts[from_t].clone();
+            let mut row = vec![Value::Null; from_schema.columns.len()];
+            row[from_layout.time] = Value::Ts(now);
+            if let Some(col) = from_layout.updated_at {
+                row[col] = Value::Ts(now);
+            }
+            if let Some(col) = from_layout.status {
+                row[col] = Value::from(self.spec.tables[from_t].statuses()[0]);
+            }
+            // Match shared parent FKs from `to_parents`, or pick a parent for any unshared FK.
+            let mut forced: Vec<(usize, usize, i64)> = Vec::new();
+            for (li, &p) in from_layout.parents.iter().enumerate() {
+                if let Some(&(_, prow)) = to_parents.iter().flatten().find(|&&(tp, _)| tp == p) {
+                    forced.push((li, p, prow));
+                }
+            }
+            let home = self.sample_block(from_t);
+            let Some(from_parents) = self.pick_parents(from_t, home, &forced) else {
+                continue;
+            };
+            for (&fk_col, parent) in from_layout.fks.iter().zip(&from_parents) {
+                row[fk_col] = parent.map_or(Value::Null, |(_, prow)| Value::Int(prow));
+            }
+            // Copy compatible non-PK/non-time/non-FK columns from `to_row`, otherwise populate defaults.
+            let to_time_idx = to_schema.time_index();
+            for (ci, col) in from_schema.columns.iter().enumerate() {
+                if ci == from_schema.pkey_index()
+                    || ci == from_layout.time
+                    || from_layout.fks.contains(&ci)
+                    || row[ci] != Value::Null
+                {
+                    continue;
+                }
+                if let Ok(tci) = to_schema.index(&col.name)
+                    && Some(tci) != to_time_idx
+                    && to_schema.columns[tci].dtype == col.dtype
+                    && (to_row[tci] != Value::Null || col.nullable)
+                {
+                    row[ci] = to_row[tci].clone();
+                    continue;
+                }
+                if !col.nullable {
+                    row[ci] = match col.dtype {
+                        ColumnType::Int => Value::Int(0),
+                        ColumnType::Float => Value::Float(0.0),
+                        ColumnType::String => Value::Str("migrated".to_owned()),
+                        ColumnType::Bool => Value::Bool(false),
+                        ColumnType::Timestamp => Value::Ts(now),
+                    };
+                }
+            }
+            let _ = self.engine.insert(from_t, row, lag)?;
+        }
+        Ok(())
     }
 
     fn entity_selector_ctx(&self, t: usize, row_id: i64, entity_key: i64) -> EntitySelectorCtx<'_> {
         EntitySelectorCtx {
             bp: self.paths[t].get(&row_id).copied(),
             fallback_bp: None,
-            cohorts: self.narrative.tables[t].entity_cohorts.get(&entity_key),
+            cohorts: self.narrative.tables[t].world.entity_cohorts.get(&entity_key),
             level_z: self.layouts[t]
                 .level_node
                 .and_then(|li| self.entities[t].get(&row_id).map(|e| e.values[li])),
@@ -419,7 +590,7 @@ impl RandomSimulator {
         entity_key: i64,
         node_name: &str,
     ) -> f64 {
-        let shifts = &self.narrative.tables[t].node_shifts;
+        let shifts = &self.narrative.tables[t].world.node_shifts;
         if shifts.is_empty() {
             return 0.0;
         }
@@ -448,6 +619,33 @@ impl RandomSimulator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn register_and_schedule_cohort(
+        &mut self,
+        cohort_id: &str,
+        table: &str,
+        count: usize,
+        pin_block: Option<(usize, usize)>,
+        spread_days: f64,
+        now: Ts,
+        beat_idx: usize,
+        iv_idx: usize,
+    ) -> Result<()> {
+        let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+        let n_top = self.spec.tables[t].top_weights.len().max(1);
+        let n_sub = self.spec.tables[t].sub_weights.len().max(1);
+        let chosen_block = pin_block.map_or_else(
+            || (self.narrative_rng.below(n_top), self.narrative_rng.below(n_sub)),
+            |(tb, sb)| (tb % n_top, sb % n_sub),
+        );
+        self.narrative.cohorts.entry(cohort_id.to_owned()).or_insert_with(|| CohortRecord {
+            table: t,
+            pin_block: chosen_block,
+            entity_keys: Vec::new(),
+        });
+        self.schedule_spread_spawns(now, count, spread_days, beat_idx, iv_idx)
+    }
+
     pub(super) fn on_narrative_beat(&mut self, beat_idx: usize) -> Result<()> {
         let beat = self.narrative.beats[beat_idx].clone();
         let now = self.engine.now();
@@ -468,160 +666,311 @@ impl RandomSimulator {
 
         for (iv_idx, iv) in beat.interventions.iter().enumerate() {
             match iv {
-                Intervention::ShiftEdge {
+                Intervention::World(op) => self.apply_world_op(op, &beat, now, beat_idx, iv_idx)?,
+                Intervention::Warehouse(op) => self.apply_warehouse_op(op, &beat, now, beat_idx, iv_idx)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_world_op(
+        &mut self,
+        op: &WorldOp,
+        beat: &NarrativeBeat,
+        now: Ts,
+        beat_idx: usize,
+        iv_idx: usize,
+    ) -> Result<()> {
+        match op {
+            WorldOp::ShiftEdge {
+                table,
+                target_node,
+                source_scope,
+                source_node,
+                selector,
+                delta_weight,
+                envelope,
+            } => {
+                let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+                let Some(&target_node_idx) = self.layouts[t].nodes.get(target_node) else { return Ok(()) };
+                self.narrative.tables[t].world.edge_shifts.push(ActiveEdgeShift {
+                    start_day: beat.day,
+                    target_node_idx,
+                    source: Source::new(source_scope.clone(), source_node.clone()),
+                    selector: selector.clone(),
+                    delta_weight: *delta_weight,
+                    envelope: envelope.clone(),
+                });
+            }
+            WorldOp::ShiftNode { table, node, selector, delta_z, envelope } => {
+                let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+                let Some(&node_idx) = self.layouts[t].nodes.get(node) else { return Ok(()) };
+                self.narrative.tables[t].world.node_shifts.push(ActiveNodeShift {
+                    start_day: beat.day,
+                    node_idx,
+                    node_name: node.clone(),
+                    selector: selector.clone(),
+                    delta_z: *delta_z,
+                    envelope: envelope.clone(),
+                });
+            }
+            WorldOp::ScaleRate { .. } => {}
+            WorldOp::SpawnCohort { cohort_id, table, count, pin_block, spread_days, .. } => {
+                self.register_and_schedule_cohort(
+                    cohort_id,
                     table,
-                    target_node,
-                    source_scope,
-                    source_node,
-                    selector,
-                    delta_weight,
-                    envelope,
-                } => {
-                    let Ok(t) = self.spec.table_index(table) else { continue };
-                    let Some(&target_node_idx) = self.layouts[t].nodes.get(target_node) else { continue };
-                    self.narrative.tables[t].edge_shifts.push(ActiveEdgeShift {
-                        start_day: beat.day,
-                        target_node_idx,
-                        source: Source::new(source_scope.clone(), source_node.clone()),
-                        selector: selector.clone(),
-                        delta_weight: *delta_weight,
-                        envelope: envelope.clone(),
-                    });
+                    *count,
+                    *pin_block,
+                    *spread_days,
+                    now,
+                    beat_idx,
+                    iv_idx,
+                )?;
+            }
+            WorldOp::CohortActivity { extra_rows_per_day, duration_days, .. } => {
+                let end_at = now.plus_days(*duration_days);
+                let first_delay = self.narrative_rng.exponential(1.0 / extra_rows_per_day.max(0.05));
+                let first_at = now.plus_days(first_delay.min(*duration_days * 0.5));
+                if first_at <= end_at {
+                    self.engine.schedule(
+                        first_at,
+                        Action::CohortBurst { beat_idx, intervention_idx: iv_idx, end_at },
+                    )?;
                 }
-                Intervention::ShiftNode { table, node, selector, delta_z, envelope } => {
-                    let Ok(t) = self.spec.table_index(table) else { continue };
-                    let Some(&node_idx) = self.layouts[t].nodes.get(node) else { continue };
-                    self.narrative.tables[t].node_shifts.push(ActiveNodeShift {
-                        start_day: beat.day,
-                        node_idx,
-                        node_name: node.clone(),
-                        selector: selector.clone(),
-                        delta_z: *delta_z,
-                        envelope: envelope.clone(),
-                    });
-                }
-                Intervention::ScaleRate { .. } => {}
-                Intervention::SpawnCohort { cohort_id, table, count, pin_block, spread_days, .. } => {
-                    let Ok(t) = self.spec.table_index(table) else { continue };
-                    let n_top = self.spec.tables[t].top_weights.len().max(1);
-                    let n_sub = self.spec.tables[t].sub_weights.len().max(1);
-                    let chosen_block = pin_block.map_or_else(
-                        || (self.narrative_rng.below(n_top), self.narrative_rng.below(n_sub)),
-                        |(tb, sb)| (tb % n_top, sb % n_sub),
-                    );
-                    self.narrative.cohorts.entry(cohort_id.clone()).or_insert_with(|| CohortRecord {
-                        table: t,
-                        pin_block: chosen_block,
-                        entity_keys: Vec::new(),
-                    });
-                    self.schedule_spread_spawns(now, *count, *spread_days, beat_idx, iv_idx)?;
-                }
-                Intervention::CohortActivity { extra_rows_per_day, duration_days, .. } => {
-                    let end_at = now.plus_days(*duration_days);
-                    let first_delay = self.narrative_rng.exponential(1.0 / extra_rows_per_day.max(0.05));
-                    let first_at = now.plus_days(first_delay.min(*duration_days * 0.5));
-                    if first_at <= end_at {
-                        self.engine.schedule(
-                            first_at,
-                            Action::CohortBurst { beat_idx, intervention_idx: iv_idx, end_at },
-                        )?;
-                    }
-                }
-                Intervention::MassLifecycle { table, selector, action, fraction } => {
-                    self.on_mass_lifecycle(table, selector, action, *fraction)?;
-                }
-                Intervention::IngestIncident { table, duration_days, op } => {
-                    let Ok(t) = self.spec.table_index(table) else { continue };
-                    let schema_t = &self.engine.schema().tables[t];
-                    let incident = match op {
-                        IngestOp::ExtraLag { mean_days } => {
-                            Some(RowIncident::ExtraLag { mean_days: *mean_days })
-                        }
-                        IngestOp::NullSpike { column, prob } => schema_t
-                            .index(column)
-                            .ok()
-                            .map(|col_idx| RowIncident::NullSpike { col_idx, prob: *prob }),
-                        IngestOp::ScaleValue { column, multiplier } => {
-                            schema_t.index(column).ok().map(|col_idx| RowIncident::ScaleValue {
-                                col_idx,
-                                digits: self.spec.tables[t].column_digits(column),
-                                mult: *multiplier,
-                            })
-                        }
-                        IngestOp::SentinelNull { column, sentinel_value, prob } => {
-                            schema_t.index(column).ok().map(|col_idx| RowIncident::SentinelNull {
-                                col_idx,
-                                sentinel: *sentinel_value,
-                                prob: *prob,
-                            })
-                        }
-                        IngestOp::TzOffset { column, offset_hours } => {
-                            schema_t.index(column).ok().map(|col_idx| RowIncident::TzOffset {
-                                col_idx,
-                                offset_days: *offset_hours / 24.0,
-                            })
-                        }
-                        IngestOp::RenameCategory { column, old_label, new_label } => {
-                            schema_t.index(column).ok().map(|col_idx| RowIncident::CatRename {
-                                col_idx,
-                                old_label: old_label.clone(),
-                                new_label: new_label.clone(),
-                            })
-                        }
-                        IngestOp::DuplicateRow { rate } => Some(RowIncident::Duplicate { rate: *rate }),
-                        IngestOp::ReversalRow { amount_col, reversal_status, rate } => {
-                            schema_t.index(amount_col).ok().map(|amount_col_idx| RowIncident::Reversal {
-                                amount_col_idx,
-                                status_col_idx: self.layouts[t].status,
-                                reversal_status: reversal_status.clone(),
-                                rate: *rate,
-                            })
-                        }
+            }
+            WorldOp::MassLifecycle { table, selector, action, fraction } => {
+                self.on_mass_lifecycle(table, selector, action, *fraction)?;
+            }
+            WorldOp::ReversalBurst { table, duration_days, amount_col, reversal_status, rate } => {
+                let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+                if let Ok(amount_col_idx) = self.engine.schema().tables[t].index(amount_col) {
+                    let rule = ReversalRule {
+                        amount_col_idx,
+                        status_col_idx: self.layouts[t].status,
+                        reversal_status: reversal_status.clone(),
+                        rate: *rate,
                     };
-                    if let Some(inc) = incident {
-                        self.narrative.tables[t].incidents.push(Windowed::new(beat.day, *duration_days, inc));
+                    self.narrative.tables[t]
+                        .world
+                        .reversals
+                        .push(Windowed::new(beat.day, Some(*duration_days), rule));
+                }
+            }
+            WorldOp::PerturbEntities { table, selector, node_offsets, fraction } => {
+                let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+                if !self.table_lifecycle[t].is_present() {
+                    return Ok(());
+                }
+                let resolved: Vec<(usize, f64)> = node_offsets
+                    .iter()
+                    .filter_map(|(name, &delta)| self.layouts[t].nodes.get(name).map(|&idx| (idx, delta)))
+                    .collect();
+                if resolved.is_empty() {
+                    return Ok(());
+                }
+                for row_id in self.matching_live_entities(t, selector) {
+                    if *fraction < 1.0 && self.narrative_rng.random() >= *fraction {
+                        continue;
+                    }
+                    if let Some(state) = self.entities[t].get_mut(&row_id) {
+                        for &(idx, delta) in &resolved {
+                            state.values[idx] += delta;
+                        }
+                        state.recompute_behaviors(&self.layouts[t], &self.spec.params);
+                        self.narrative.stats.lifecycle_mutations += 1;
                     }
                 }
-                Intervention::LaunchTable { table, seed_rows } => {
-                    if let Ok(t) = self.spec.table_index(table) {
-                        self.launch_table(t, *seed_rows, &beat.id, &beat.arc_id)?;
+            }
+            WorldOp::ShiftLinking { child_table, fk_column, delta_stay_top, delta_stay_sub, envelope } => {
+                let Ok(t) = self.spec.table_index(child_table) else { return Ok(()) };
+                if let Some(link_idx) =
+                    self.spec.tables[t].links.iter().position(|l| l.column_name() == *fk_column)
+                {
+                    self.narrative.tables[t].world.link_shifts.push(ActiveLinkShift {
+                        start_day: beat.day,
+                        link_idx,
+                        delta_stay_top: *delta_stay_top,
+                        delta_stay_sub: *delta_stay_sub,
+                        envelope: envelope.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_warehouse_op(
+        &mut self,
+        op: &WarehouseOp,
+        beat: &NarrativeBeat,
+        now: Ts,
+        beat_idx: usize,
+        iv_idx: usize,
+    ) -> Result<()> {
+        match op {
+            WarehouseOp::IngestIncident { table, duration_days, op } => {
+                let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+                let schema_t = &self.engine.schema().tables[t];
+                let incident = match op {
+                    IngestOp::ExtraLag { mean_days } => Some(RowIncident::ExtraLag { mean_days: *mean_days }),
+                    IngestOp::NullSpike { column, prob } => schema_t
+                        .index(column)
+                        .ok()
+                        .map(|col_idx| RowIncident::NullSpike { col_idx, prob: *prob }),
+                    IngestOp::ScaleValue { column, multiplier } => {
+                        schema_t.index(column).ok().map(|col_idx| RowIncident::ScaleValue {
+                            col_idx,
+                            digits: self.spec.tables[t].column_digits(column),
+                            mult: *multiplier,
+                        })
+                    }
+                    IngestOp::SentinelNull { column, sentinel_value, prob } => {
+                        schema_t.index(column).ok().map(|col_idx| RowIncident::SentinelNull {
+                            col_idx,
+                            sentinel: *sentinel_value,
+                            prob: *prob,
+                        })
+                    }
+                    IngestOp::TzOffset { column, offset_hours } => {
+                        schema_t.index(column).ok().map(|col_idx| RowIncident::TzOffset {
+                            col_idx,
+                            offset_days: *offset_hours / 24.0,
+                        })
+                    }
+                    IngestOp::RenameCategory { column, old_label, new_label } => {
+                        schema_t.index(column).ok().map(|col_idx| RowIncident::CatRename {
+                            col_idx,
+                            old_label: old_label.clone(),
+                            new_label: new_label.clone(),
+                        })
+                    }
+                    IngestOp::DuplicateRow { rate } => Some(RowIncident::Duplicate { rate: *rate }),
+                };
+                if let Some(inc) = incident {
+                    self.narrative.tables[t]
+                        .warehouse
+                        .incidents
+                        .push(Windowed::new(beat.day, *duration_days, inc));
+                }
+            }
+            WarehouseOp::ChurnDim { table, selector, updates_per_entity, duration_days, fraction } => {
+                self.on_churn_dim(table, selector, *updates_per_entity, *duration_days, *fraction)?;
+            }
+            WarehouseOp::BackfillTimestamp { table, column, lookback_days, fraction } => {
+                self.on_backfill_timestamp(table, column, *lookback_days, *fraction)?;
+            }
+            WarehouseOp::LeakTestAccounts { cohort_id, table, count, pin_block, spread_days, .. } => {
+                self.register_and_schedule_cohort(
+                    cohort_id,
+                    table,
+                    *count,
+                    *pin_block,
+                    *spread_days,
+                    now,
+                    beat_idx,
+                    iv_idx,
+                )?;
+            }
+            WarehouseOp::JoinIncident { child_table, fk_column, duration_days, op } => {
+                let Ok(child_t) = self.spec.table_index(child_table) else { return Ok(()) };
+                let Some(link_idx) =
+                    self.spec.tables[child_t].links.iter().position(|l| l.column_name() == *fk_column)
+                else {
+                    return Ok(());
+                };
+                match op {
+                    JoinOp::OrphanFk { rate } => {
+                        if let Ok(col_idx) = self.engine.schema().tables[child_t].index(fk_column) {
+                            self.narrative.tables[child_t].warehouse.incidents.push(Windowed::new(
+                                beat.day,
+                                *duration_days,
+                                RowIncident::OrphanFk { col_idx, rate: *rate },
+                            ));
+                        }
+                    }
+                    JoinOp::HardDeleteParent { selector, fraction } => {
+                        let parent_t = self.layouts[child_t].parents[link_idx];
+                        if !self.table_lifecycle[parent_t].is_present() {
+                            return Ok(());
+                        }
+                        let matched = self.matching_live_entities(parent_t, selector);
+                        for row_id in matched {
+                            if self.pools[parent_t].len() <= 1 {
+                                break;
+                            }
+                            if *fraction < 1.0 && self.narrative_rng.random() >= *fraction {
+                                continue;
+                            }
+                            if self.pools[parent_t].contains(row_id) {
+                                self.pools[parent_t].remove(row_id)?;
+                            }
+                            self.entities[parent_t].remove(&row_id);
+                            self.engine.delete(parent_t, row_id, Span::ZERO)?;
+                            self.narrative.stats.lifecycle_mutations += 1;
+                        }
+                    }
+                    JoinOp::InactiveParentActivity { rate } => {
+                        self.narrative.tables[child_t]
+                            .warehouse
+                            .inactive_parent_links
+                            .push(Windowed::new(
+                                beat.day,
+                                *duration_days,
+                                InactiveParentRule { link_idx, rate: *rate },
+                            ));
                     }
                 }
-                Intervention::DeprecateTable { table, drop, drop_after_days } => {
-                    if let Ok(t) = self.spec.table_index(table) {
-                        self.schedule_deprecate_and_drop(
-                            t,
-                            0.0,
-                            *drop,
-                            *drop_after_days,
-                            beat_idx,
-                            &beat.id,
-                            &beat.arc_id,
-                        )?;
-                    }
+            }
+            WarehouseOp::LaunchTable { table, seed_rows } => {
+                if let Ok(t) = self.spec.table_index(table) {
+                    self.launch_table(t, *seed_rows, &beat.id, &beat.arc_id)?;
                 }
-                Intervention::MigrateTable {
-                    from_table,
-                    to_table,
-                    overlap_days,
-                    drop_old,
-                    drop_after_days,
-                    seed_rows,
-                } => {
-                    if let Ok(to_t) = self.spec.table_index(to_table) {
-                        self.launch_table(to_t, *seed_rows, &beat.id, &beat.arc_id)?;
+            }
+            WarehouseOp::DeprecateTable { table, drop, drop_after_days } => {
+                if let Ok(t) = self.spec.table_index(table) {
+                    self.schedule_deprecate_and_drop(
+                        t,
+                        0.0,
+                        *drop,
+                        *drop_after_days,
+                        beat_idx,
+                        &beat.id,
+                        &beat.arc_id,
+                    )?;
+                }
+            }
+            WarehouseOp::MigrateTable {
+                from_table,
+                to_table,
+                overlap_days,
+                dual_write_dup_rate,
+                drop_old,
+                drop_after_days,
+                seed_rows,
+            } => {
+                if let Ok(to_t) = self.spec.table_index(to_table) {
+                    if *overlap_days > 0.0
+                        && *dual_write_dup_rate > 0.0
+                        && let Ok(from_t) = self.spec.table_index(from_table)
+                    {
+                        self.narrative.tables[to_t].warehouse.dual_writes.push(Windowed::new(
+                            beat.day,
+                            Some(*overlap_days),
+                            DualWriteMirror { from_table: from_t, rate: *dual_write_dup_rate },
+                        ));
                     }
-                    if let Ok(from_t) = self.spec.table_index(from_table) {
-                        self.schedule_deprecate_and_drop(
-                            from_t,
-                            *overlap_days,
-                            *drop_old,
-                            *drop_after_days,
-                            beat_idx,
-                            &beat.id,
-                            &beat.arc_id,
-                        )?;
-                    }
+                    self.launch_table(to_t, *seed_rows, &beat.id, &beat.arc_id)?;
+                }
+                if let Ok(from_t) = self.spec.table_index(from_table) {
+                    self.schedule_deprecate_and_drop(
+                        from_t,
+                        *overlap_days,
+                        *drop_old,
+                        *drop_after_days,
+                        beat_idx,
+                        &beat.id,
+                        &beat.arc_id,
+                    )?;
                 }
             }
         }
@@ -739,28 +1088,37 @@ impl RandomSimulator {
     }
 
     pub(super) fn on_cohort_spawn(&mut self, beat_idx: usize, intervention_idx: usize) -> Result<()> {
-        let Intervention::SpawnCohort {
-            cohort_id,
-            table,
-            node_offsets,
-            mut category_overrides,
-            name_prefix,
-            ..
-        } = self.narrative.beats[beat_idx].interventions[intervention_idx].clone()
-        else {
-            return Ok(());
-        };
+        let (cohort_id, table, node_offsets, mut category_overrides, name_prefix) =
+            match self.narrative.beats[beat_idx].interventions[intervention_idx].clone() {
+                Intervention::World(WorldOp::SpawnCohort {
+                    cohort_id,
+                    table,
+                    node_offsets,
+                    category_overrides,
+                    ..
+                }) => (cohort_id, table, node_offsets, category_overrides, None),
+                Intervention::Warehouse(WarehouseOp::LeakTestAccounts {
+                    cohort_id,
+                    table,
+                    column,
+                    prefix,
+                    node_offsets,
+                    category_overrides,
+                    ..
+                }) => (cohort_id, table, node_offsets, category_overrides, Some((column, prefix))),
+                _ => return Ok(()),
+            };
         let Ok(t) = self.spec.table_index(&table) else { return Ok(()) };
         if !self.table_lifecycle[t].accepts_new_rows() {
             return Ok(());
         }
-        if let Some(np) = name_prefix {
+        if let Some((column, prefix)) = name_prefix {
             let seq = {
                 let entry = self.narrative.test_account_seq.entry((beat_idx, intervention_idx)).or_insert(0);
                 *entry += 1;
                 *entry
             };
-            category_overrides.insert(np.column, format!("{}_{seq:03}", np.prefix));
+            category_overrides.insert(column, format!("{prefix}_{seq:03}"));
         }
         let pin_block = self.narrative.cohorts.get(&cohort_id).map_or((0, 0), |rec| rec.pin_block);
         let Some(parents) = self.pick_parents(t, pin_block, &[]) else {
@@ -799,14 +1157,14 @@ impl RandomSimulator {
         intervention_idx: usize,
         end_at: Ts,
     ) -> Result<()> {
-        let Intervention::CohortActivity {
+        let Intervention::World(WorldOp::CohortActivity {
             table,
             source_cohort,
             target_cohort,
             extra_rows_per_day,
             node_offsets,
             ..
-        } = self.narrative.beats[beat_idx].interventions[intervention_idx].clone()
+        }) = self.narrative.beats[beat_idx].interventions[intervention_idx].clone()
         else {
             return Ok(());
         };
@@ -940,7 +1298,7 @@ impl RandomSimulator {
                     let ctx = EntitySelectorCtx {
                         bp: self.paths[t].get(&row_id).copied(),
                         fallback_bp: None,
-                        cohorts: self.narrative.tables[t].row_cohorts.get(&row_id),
+                        cohorts: self.narrative.tables[t].world.row_cohorts.get(&row_id),
                         level_z: self.layouts[t]
                             .level_node
                             .and_then(|li| self.entities[t].get(&row_id).map(|e| e.values[li])),
@@ -983,44 +1341,71 @@ impl RandomSimulator {
                     )?;
                 }
             }
-            LifecycleOp::ChurnDim { updates_per_entity, duration_days } => {
-                let matched = self.matching_live_entities(t, selector);
-                let n_updates = (*updates_per_entity).max(1);
-                for row_id in matched {
-                    if fraction < 1.0 && self.narrative_rng.random() >= fraction {
-                        continue;
-                    }
-                    let entity_key = self.entity_key_of(t, row_id);
-                    for k in 0..n_updates {
-                        let frac = (k as f64 + 0.5) / (n_updates as f64);
-                        let jitter = self.narrative_rng.uniform(0.0, 0.25 / (n_updates as f64));
-                        let at = now.plus_days((*duration_days * (frac + jitter)).min(*duration_days));
-                        self.engine.schedule(at, Action::DimUpdate(t, entity_key))?;
-                    }
-                }
+        }
+        Ok(())
+    }
+
+    fn on_churn_dim(
+        &mut self,
+        table: &str,
+        selector: &Selector,
+        updates_per_entity: usize,
+        duration_days: f64,
+        fraction: f64,
+    ) -> Result<()> {
+        let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+        if !self.table_lifecycle[t].is_present() {
+            return Ok(());
+        }
+        let now = self.engine.now();
+        let matched = self.matching_live_entities(t, selector);
+        let n_updates = updates_per_entity.max(1);
+        for row_id in matched {
+            if fraction < 1.0 && self.narrative_rng.random() >= fraction {
+                continue;
             }
-            LifecycleOp::BackfillTimestamp { column, lookback_days } => {
-                let Ok(col_idx) = self.engine.schema().tables[t].index(column) else {
-                    return Ok(());
-                };
-                let cutoff = now.plus_days(-*lookback_days);
-                let time_col = self.layouts[t].time;
-                let target_rows: Vec<i64> = self
-                    .engine
-                    .rows(t)
-                    .filter_map(|(rid, row)| match row[time_col] {
-                        Value::Ts(ts) if ts >= cutoff && ts <= now => Some(rid),
-                        _ => None,
-                    })
-                    .collect();
-                for rid in target_rows {
-                    if fraction < 1.0 && self.narrative_rng.random() >= fraction {
-                        continue;
-                    }
-                    self.engine.correct(t, rid, &[(col_idx, Value::Ts(now))], Span::ZERO)?;
-                    self.narrative.stats.corrections_applied += 1;
-                }
+            let entity_key = self.entity_key_of(t, row_id);
+            for k in 0..n_updates {
+                let frac = (k as f64 + 0.5) / (n_updates as f64);
+                let jitter = self.narrative_rng.uniform(0.0, 0.25 / (n_updates as f64));
+                let at = now.plus_days((duration_days * (frac + jitter)).min(duration_days));
+                self.engine.schedule(at, Action::DimUpdate(t, entity_key))?;
             }
+        }
+        Ok(())
+    }
+
+    fn on_backfill_timestamp(
+        &mut self,
+        table: &str,
+        column: &str,
+        lookback_days: f64,
+        fraction: f64,
+    ) -> Result<()> {
+        let Ok(t) = self.spec.table_index(table) else { return Ok(()) };
+        if !self.table_lifecycle[t].is_present() {
+            return Ok(());
+        }
+        let Ok(col_idx) = self.engine.schema().tables[t].index(column) else {
+            return Ok(());
+        };
+        let now = self.engine.now();
+        let cutoff = now.plus_days(-lookback_days);
+        let time_col = self.layouts[t].time;
+        let target_rows: Vec<i64> = self
+            .engine
+            .rows(t)
+            .filter_map(|(rid, row)| match row[time_col] {
+                Value::Ts(ts) if ts >= cutoff && ts <= now => Some(rid),
+                _ => None,
+            })
+            .collect();
+        for rid in target_rows {
+            if fraction < 1.0 && self.narrative_rng.random() >= fraction {
+                continue;
+            }
+            self.engine.correct(t, rid, &[(col_idx, Value::Ts(now))], Span::ZERO)?;
+            self.narrative.stats.corrections_applied += 1;
         }
         Ok(())
     }

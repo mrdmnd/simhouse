@@ -246,15 +246,3 @@ class World:
             f"World(domain={self.domain!r}, seed={self.seed}, "
             f"tables={len(self.tables)}, days={self.days:.1f}, n_events={self.n_events})"
         )
-
-
-def generate(
-    *,
-    seed: int = 1,
-    tables: int | None = None,
-    days: float = 180.0,
-    start: datetime | str | None = None,
-) -> World:
-    """Generate a synthetic relational warehouse `World` in memory."""
-    start_iso = _format_iso_utc(start) if start is not None else None
-    return World(_simhouse.generate(seed=seed, tables=tables, days=days, start=start_iso))

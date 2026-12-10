@@ -1,5 +1,5 @@
 //! Command-line interface: world commands (`generate`, `generate-many`, `snapshot`, `info`) and
-//! evaluation commands (`propose`, `audit`, `calibrate`, `run`).
+//! evaluation commands (`evalgen`, `run`).
 
 mod evalgen;
 mod world;
@@ -24,12 +24,8 @@ enum Command {
     GenerateMany(world::GenerateManyArgs),
     /// Materialize a point-in-time snapshot.
     Snapshot(world::SnapshotArgs),
-    /// Propose forecast and/or analytical evaluation tasks for a generated world.
-    Propose(evalgen::ProposeArgs),
-    /// Run Solvability Audit (hinted blind-reproducibility filter) on proposed analytical tasks.
-    Audit(evalgen::AuditArgs),
-    /// Calibrate proposed analytical tasks against a multi-model frontier panel (~50% pass rate).
-    Calibrate(evalgen::CalibrateArgs),
+    /// Generate, audit, and calibrate evaluation tasks for a world.
+    Evalgen(evalgen::EvalgenArgs),
     /// Run one blind solver rollout of an analytical task, streaming the agent transcript as JSONL.
     Run(evalgen::RunArgs),
     /// Summarize a world.
@@ -47,9 +43,7 @@ pub fn run() -> Result<()> {
         Command::GenerateMany(args) => world::cmd_generate_many(args),
         Command::Snapshot(args) => world::cmd_snapshot(&args),
         Command::Info(args) => world::cmd_info(&args),
-        Command::Propose(args) => evalgen::cmd_propose(&args),
-        Command::Audit(args) => evalgen::cmd_audit(&args),
-        Command::Calibrate(args) => evalgen::cmd_calibrate(&args),
+        Command::Evalgen(args) => evalgen::cmd_evalgen(&args),
         Command::Run(args) => evalgen::cmd_run(&args),
     }
 }

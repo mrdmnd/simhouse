@@ -7,7 +7,10 @@ use crate::causal::scm::{NodeRole, SELF};
 use crate::naming::dictionary::{NameMap, WorldDictionary};
 use crate::warehouse::{RandomWorldSpec, Role, STATUS_COL, TableEvolutionHint, TableSpec};
 
-use super::{IngestOp, Intervention, LifecycleOp, NamePrefix, NarrativeBeat, NarrativeTimeline, Selector};
+use super::{
+    IngestOp, Intervention, JoinOp, LifecycleOp, NarrativeBeat, NarrativeTimeline, Selector, WarehouseOp,
+    WorldOp,
+};
 
 const MAX_EDGE_DELTA: f64 = 2.0;
 const MAX_NODE_DELTA: f64 = 2.5;
@@ -36,6 +39,22 @@ fn compile_node_offsets(
             table.scm.node(&node_int).map(|_| (node_int, delta.clamp(-MAX_NODE_DELTA, MAX_NODE_DELTA)))
         })
         .collect()
+}
+
+fn compile_category_overrides(
+    inv: &WorldDictionary,
+    table: &TableSpec,
+    raw: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut cat_ov = BTreeMap::new();
+    for (raw_col, raw_val) in raw {
+        if let Some(col_int) = inv.resolve_col(&table.name, raw_col)
+            && let Some(val_int) = inv.resolve_val(&table.name, &col_int, raw_val)
+        {
+            cat_ov.insert(col_int, val_int);
+        }
+    }
+    cat_ov
 }
 
 /// Compile a timeline authored against public names (or internal names) into validated, clamped
@@ -220,7 +239,7 @@ pub(super) fn validate_evolution_candidates_covered(
             if let Some((t, _)) = plan.deprecate {
                 deprecated.insert(t);
             }
-            if let Intervention::MigrateTable { from_table, to_table, .. } = iv {
+            if let Intervention::Warehouse(WarehouseOp::MigrateTable { from_table, to_table, .. }) = iv {
                 migrated_pairs.insert((from_table.as_str(), to_table.as_str()));
             }
         }
@@ -355,6 +374,39 @@ fn clamp_drop_after(drop: bool, drop_after_days: Option<f64>) -> Option<f64> {
     drop.then(|| drop_after_days.map(|d| d.clamp(0.0, MAX_DROP_AFTER_DAYS)).filter(|&d| d > 0.0)).flatten()
 }
 
+fn find_table<'a>(
+    spec: &'a RandomWorldSpec,
+    inv: &WorldDictionary,
+    raw: &str,
+    ctx: &str,
+) -> std::result::Result<&'a TableSpec, String> {
+    let internal = inv.resolve_table(raw).ok_or_else(|| format!("{ctx}: unknown table '{raw}'"))?;
+    spec.tables
+        .iter()
+        .find(|t| t.name == internal)
+        .ok_or_else(|| format!("{ctx}: table '{internal}' missing from spec"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_checked_col(
+    inv: &WorldDictionary,
+    t: &TableSpec,
+    raw: &str,
+    unknown_label: &str,
+    check_label: &str,
+    pred: fn(&TableSpec, &str) -> bool,
+    req: &str,
+    ctx: &str,
+) -> std::result::Result<String, String> {
+    let c = inv
+        .resolve_col(&t.name, raw)
+        .ok_or_else(|| format!("{ctx}: unknown {unknown_label} '{raw}' on '{}'", t.name))?;
+    if !pred(t, &c) {
+        return Err(format!("{ctx}: {check_label} '{c}' on '{}' {req}", t.name));
+    }
+    Ok(c)
+}
+
 fn compile_intervention(
     iv: &Intervention,
     spec: &RandomWorldSpec,
@@ -362,31 +414,23 @@ fn compile_intervention(
     known_cohorts: &mut BTreeSet<String>,
     ctx: &str,
 ) -> std::result::Result<Intervention, String> {
-    let find_table = |raw: &str| -> std::result::Result<&TableSpec, String> {
-        let internal = inv.resolve_table(raw).ok_or_else(|| format!("{ctx}: unknown table '{raw}'"))?;
-        spec.tables
-            .iter()
-            .find(|t| t.name == internal)
-            .ok_or_else(|| format!("{ctx}: table '{internal}' missing from spec"))
-    };
-    let resolve_checked_col = |t: &TableSpec,
-                               raw: &str,
-                               unknown_label: &str,
-                               check_label: &str,
-                               pred: fn(&TableSpec, &str) -> bool,
-                               req: &str|
-     -> std::result::Result<String, String> {
-        let c = inv
-            .resolve_col(&t.name, raw)
-            .ok_or_else(|| format!("{ctx}: unknown {unknown_label} '{raw}' on '{}'", t.name))?;
-        if !pred(t, &c) {
-            return Err(format!("{ctx}: {check_label} '{c}' on '{}' {req}", t.name));
-        }
-        Ok(c)
-    };
-
     match iv {
-        Intervention::ShiftEdge {
+        Intervention::World(op) => compile_world_op(op, spec, inv, known_cohorts, ctx).map(Intervention::World),
+        Intervention::Warehouse(op) => {
+            compile_warehouse_op(op, spec, inv, known_cohorts, ctx).map(Intervention::Warehouse)
+        }
+    }
+}
+
+fn compile_world_op(
+    op: &WorldOp,
+    spec: &RandomWorldSpec,
+    inv: &WorldDictionary,
+    known_cohorts: &mut BTreeSet<String>,
+    ctx: &str,
+) -> std::result::Result<WorldOp, String> {
+    match op {
+        WorldOp::ShiftEdge {
             table,
             target_node,
             source_scope,
@@ -395,7 +439,7 @@ fn compile_intervention(
             delta_weight,
             envelope,
         } => {
-            let t = find_table(table)?;
+            let t = find_table(spec, inv, table, ctx)?;
             let target_int = inv.resolve_node(t, target_node);
             let Some(target_idx) = t.scm.index(&target_int) else {
                 return Err(format!("{ctx}: unknown target_node '{target_node}' on '{}'", t.name));
@@ -419,7 +463,7 @@ fn compile_intervention(
                 return Err(format!("{ctx}: behavior node '{src_node_int}' cannot be an edge source"));
             }
             let sel = compile_selector(selector, t, spec, inv, known_cohorts, ctx)?;
-            Ok(Intervention::ShiftEdge {
+            Ok(WorldOp::ShiftEdge {
                 table: t.name.clone(),
                 target_node: target_int,
                 source_scope: scope_int,
@@ -429,14 +473,14 @@ fn compile_intervention(
                 envelope: envelope.clamped(),
             })
         }
-        Intervention::ShiftNode { table, node, selector, delta_z, envelope } => {
-            let t = find_table(table)?;
+        WorldOp::ShiftNode { table, node, selector, delta_z, envelope } => {
+            let t = find_table(spec, inv, table, ctx)?;
             let node_int = inv.resolve_node(t, node);
             if t.scm.node(&node_int).is_none() {
                 return Err(format!("{ctx}: unknown SCM node '{node}' on '{}'", t.name));
             }
             let sel = compile_selector(selector, t, spec, inv, known_cohorts, ctx)?;
-            Ok(Intervention::ShiftNode {
+            Ok(WorldOp::ShiftNode {
                 table: t.name.clone(),
                 node: node_int,
                 selector: sel,
@@ -444,32 +488,31 @@ fn compile_intervention(
                 envelope: envelope.clamped(),
             })
         }
-        Intervention::ScaleRate { table, multiplier, envelope } => {
-            let t = find_table(table)?;
+        WorldOp::ScaleRate { table, multiplier, envelope } => {
+            let t = find_table(spec, inv, table, ctx)?;
             if t.rows_per_day <= 0.0 {
                 return Err(format!("{ctx}: table '{}' has no Poisson arrival process", t.name));
             }
-            Ok(Intervention::ScaleRate {
+            Ok(WorldOp::ScaleRate {
                 table: t.name.clone(),
                 multiplier: multiplier.clamp(MIN_RATE_MULT, MAX_RATE_MULT),
                 envelope: envelope.clamped(),
             })
         }
-        Intervention::SpawnCohort {
+        WorldOp::SpawnCohort {
             cohort_id,
             table,
             count,
             pin_block,
             node_offsets,
             category_overrides,
-            name_prefix,
             spread_days,
         } => {
             let cid = cohort_id.trim();
             if cid.is_empty() {
                 return Err(format!("{ctx}: cohort_id must not be empty"));
             }
-            let t = find_table(table)?;
+            let t = find_table(spec, inv, table, ctx)?;
             if !matches!(t.role, Role::Entity | Role::Lookup | Role::Bridge) {
                 return Err(format!(
                     "{ctx}: SpawnCohort target '{}' has role {} (expected entity/lookup/bridge)",
@@ -477,49 +520,22 @@ fn compile_intervention(
                 ));
             }
             let offsets = compile_node_offsets(inv, t, node_offsets);
-            let mut cat_ov = BTreeMap::new();
-            for (raw_col, raw_val) in category_overrides {
-                if let Some(col_int) = inv.resolve_col(&t.name, raw_col)
-                    && let Some(val_int) = inv.resolve_val(&t.name, &col_int, raw_val)
-                {
-                    cat_ov.insert(col_int, val_int);
-                }
-            }
-            let compiled_prefix = match name_prefix {
-                Some(np) => {
-                    let c = resolve_checked_col(
-                        t,
-                        &np.column,
-                        "name_prefix.column",
-                        "name_prefix column",
-                        TableSpec::is_string_name_col,
-                        "must be a display name or code string column",
-                    )?;
-                    let pref = if np.prefix.trim().is_empty() {
-                        "qa_test".to_owned()
-                    } else {
-                        np.prefix.trim().to_owned()
-                    };
-                    Some(NamePrefix { column: c, prefix: pref })
-                }
-                None => None,
-            };
+            let cat_ov = compile_category_overrides(inv, t, category_overrides);
             let n_top = t.top_weights.len().max(1);
             let n_sub = t.sub_weights.len().max(1);
             let pinned = pin_block.map(|(tb, sb)| (tb % n_top, sb % n_sub));
             known_cohorts.insert(cid.to_owned());
-            Ok(Intervention::SpawnCohort {
+            Ok(WorldOp::SpawnCohort {
                 cohort_id: cid.to_owned(),
                 table: t.name.clone(),
                 count: (*count).clamp(1, MAX_COHORT_COUNT),
                 pin_block: pinned,
                 node_offsets: offsets,
                 category_overrides: cat_ov,
-                name_prefix: compiled_prefix,
                 spread_days: spread_days.clamp(0.0, 60.0),
             })
         }
-        Intervention::CohortActivity {
+        WorldOp::CohortActivity {
             table,
             source_cohort,
             target_cohort,
@@ -527,7 +543,7 @@ fn compile_intervention(
             duration_days,
             node_offsets,
         } => {
-            let t = find_table(table)?;
+            let t = find_table(spec, inv, table, ctx)?;
             if !matches!(t.role, Role::Activity | Role::EventStream | Role::Bridge) {
                 return Err(format!(
                     "{ctx}: CohortActivity table '{}' has role {} (expected activity/event_stream/bridge)",
@@ -542,7 +558,7 @@ fn compile_intervention(
             {
                 return Err(format!("{ctx}: unknown target_cohort '{tc}'"));
             }
-            Ok(Intervention::CohortActivity {
+            Ok(WorldOp::CohortActivity {
                 table: t.name.clone(),
                 source_cohort: source_cohort.clone(),
                 target_cohort: target_cohort.clone(),
@@ -551,8 +567,8 @@ fn compile_intervention(
                 node_offsets: compile_node_offsets(inv, t, node_offsets),
             })
         }
-        Intervention::MassLifecycle { table, selector, action, fraction } => {
-            let t = find_table(table)?;
+        WorldOp::MassLifecycle { table, selector, action, fraction } => {
+            let t = find_table(spec, inv, table, ctx)?;
             let sel = compile_selector(selector, t, spec, inv, known_cohorts, ctx)?;
             let compiled_op = match action {
                 LifecycleOp::Deactivate | LifecycleOp::AnnounceDeactivate { .. } => {
@@ -580,12 +596,14 @@ fn compile_intervention(
                         .as_deref()
                         .map(|raw_col| {
                             resolve_checked_col(
+                                inv,
                                 t,
                                 raw_col,
                                 "restatement column",
                                 "restatement column",
                                 TableSpec::is_numeric_feature,
                                 "must be numeric or amount",
+                                ctx,
                             )
                         })
                         .transpose()?;
@@ -620,42 +638,120 @@ fn compile_intervention(
                         spread_days: spread_days.clamp(0.0, 30.0),
                     }
                 }
-                LifecycleOp::ChurnDim { updates_per_entity, duration_days } => {
-                    if t.scd_type != crate::warehouse::ScdType::Type2 {
-                        return Err(format!("{ctx}: churn_dim table '{table}' is not an SCD-2 table"));
-                    }
-                    LifecycleOp::ChurnDim {
-                        updates_per_entity: (*updates_per_entity).clamp(1, 6),
-                        duration_days: duration_days.clamp(1.0, 60.0),
-                    }
-                }
-                LifecycleOp::BackfillTimestamp { column, lookback_days } => {
-                    let c = inv
-                        .resolve_col(&t.name, column)
-                        .ok_or_else(|| format!("{ctx}: unknown backfill column '{column}' on '{table}'"))?;
-                    let valid = (c == crate::warehouse::UPDATED_AT_COL
-                        && t.scd_type == crate::warehouse::ScdType::Type1)
-                        || t.is_aux_timestamp_col(&c);
-                    if !valid {
-                        return Err(format!(
-                            "{ctx}: backfill_timestamp column '{column}' on '{table}' must be updated_at (SCD-1) or an auxiliary timestamp column"
-                        ));
-                    }
-                    LifecycleOp::BackfillTimestamp {
-                        column: c,
-                        lookback_days: lookback_days.clamp(7.0, 120.0),
-                    }
-                }
             };
-            Ok(Intervention::MassLifecycle {
+            Ok(WorldOp::MassLifecycle {
                 table: t.name.clone(),
                 selector: sel,
                 action: compiled_op,
                 fraction: fraction.clamp(0.05, 1.0),
             })
         }
-        Intervention::IngestIncident { table, duration_days, op } => {
-            let t = find_table(table)?;
+        WorldOp::ReversalBurst { table, duration_days, amount_col, reversal_status, rate } => {
+            let t = find_table(spec, inv, table, ctx)?;
+            let is_referenced =
+                spec.tables.iter().any(|other| other.links.iter().any(|l| l.parent == t.name));
+            if is_referenced {
+                return Err(format!(
+                    "{ctx}: reversal_burst table '{table}' is referenced by child tables; pick a leaf table"
+                ));
+            }
+            if !duration_days.is_finite() || *duration_days <= 0.0 {
+                return Err(format!("{ctx}: reversal_burst requires positive duration_days"));
+            }
+            let c = resolve_checked_col(
+                inv,
+                t,
+                amount_col,
+                "amount_col",
+                "reversal_burst amount_col",
+                TableSpec::is_non_negative_numeric_col,
+                "must be a strictly non-negative amount/count column",
+                ctx,
+            )?;
+            let status_int = match reversal_status.as_deref() {
+                Some(raw_st) => {
+                    if !t.has_status {
+                        return Err(format!("{ctx}: reversal_burst table '{table}' has no status column"));
+                    }
+                    let resolved = inv
+                        .resolve_val(&t.name, STATUS_COL, raw_st)
+                        .ok_or_else(|| format!("{ctx}: unknown status '{raw_st}' on '{table}'"))?;
+                    Some(resolved)
+                }
+                None => None,
+            };
+            Ok(WorldOp::ReversalBurst {
+                table: t.name.clone(),
+                duration_days: duration_days.clamp(1.0, 30.0),
+                amount_col: c,
+                reversal_status: status_int,
+                rate: rate.clamp(0.1, 0.6),
+            })
+        }
+        WorldOp::PerturbEntities { table, selector, node_offsets, fraction } => {
+            let t = find_table(spec, inv, table, ctx)?;
+            let is_referenced =
+                spec.tables.iter().any(|other| other.links.iter().any(|l| l.parent == t.name));
+            if !is_referenced && !matches!(t.role, Role::Entity | Role::Lookup | Role::Bridge) {
+                return Err(format!(
+                    "{ctx}: perturb_entities table '{}' has no live entity pool (expected parent/entity table)",
+                    t.name
+                ));
+            }
+            let offsets = compile_node_offsets(inv, t, node_offsets);
+            if offsets.is_empty() {
+                return Err(format!(
+                    "{ctx}: perturb_entities on '{}' requires at least one valid SCM node in node_offsets",
+                    t.name
+                ));
+            }
+            let sel = compile_selector(selector, t, spec, inv, known_cohorts, ctx)?;
+            Ok(WorldOp::PerturbEntities {
+                table: t.name.clone(),
+                selector: sel,
+                node_offsets: offsets,
+                fraction: fraction.clamp(0.05, 1.0),
+            })
+        }
+        WorldOp::ShiftLinking { child_table, fk_column, delta_stay_top, delta_stay_sub, envelope } => {
+            let t = find_table(spec, inv, child_table, ctx)?;
+            let fk_int = inv
+                .resolve_col(&t.name, fk_column)
+                .ok_or_else(|| format!("{ctx}: unknown fk_column '{fk_column}' on '{}'", t.name))?;
+            if !t.links.iter().any(|l| l.column_name() == fk_int) {
+                return Err(format!(
+                    "{ctx}: column '{fk_column}' on '{}' is not a foreign key link",
+                    t.name
+                ));
+            }
+            let dt = delta_stay_top.clamp(-1.0, 1.0);
+            let ds = delta_stay_sub.clamp(-1.0, 1.0);
+            if dt.abs() < 1e-6 && ds.abs() < 1e-6 {
+                return Err(format!(
+                    "{ctx}: shift_linking requires non-zero delta_stay_top or delta_stay_sub"
+                ));
+            }
+            Ok(WorldOp::ShiftLinking {
+                child_table: t.name.clone(),
+                fk_column: fk_int,
+                delta_stay_top: dt,
+                delta_stay_sub: ds,
+                envelope: envelope.clamped(),
+            })
+        }
+    }
+}
+
+fn compile_warehouse_op(
+    op: &WarehouseOp,
+    spec: &RandomWorldSpec,
+    inv: &WorldDictionary,
+    known_cohorts: &mut BTreeSet<String>,
+    ctx: &str,
+) -> std::result::Result<WarehouseOp, String> {
+    match op {
+        WarehouseOp::IngestIncident { table, duration_days, op } => {
+            let t = find_table(spec, inv, table, ctx)?;
             let is_referenced =
                 spec.tables.iter().any(|other| other.links.iter().any(|l| l.parent == t.name));
             let require_window = |max_dur: f64| -> std::result::Result<Option<f64>, String> {
@@ -690,22 +786,26 @@ fn compile_intervention(
                     }
                     if (*multiplier + 1.0).abs() < 1e-6 {
                         let c = resolve_checked_col(
+                            inv,
                             t,
                             column,
                             "column",
                             "sign-flip column",
                             TableSpec::is_non_negative_numeric_col,
                             "must be a strictly non-negative amount/count column (not signed numeric)",
+                            ctx,
                         )?;
                         (require_window(30.0)?, IngestOp::ScaleValue { column: c, multiplier: -1.0 })
                     } else {
                         let c = resolve_checked_col(
+                            inv,
                             t,
                             column,
                             "column",
                             "scale_value column",
                             TableSpec::is_numeric_data_col,
                             "must be numeric or amount",
+                            ctx,
                         )?;
                         (
                             require_window(60.0)?,
@@ -718,12 +818,14 @@ fn compile_intervention(
                 }
                 IngestOp::SentinelNull { column, sentinel_value, prob } => {
                     let c = resolve_checked_col(
+                        inv,
                         t,
                         column,
                         "column",
                         "sentinel_null column",
                         TableSpec::is_non_negative_numeric_col,
                         "must be a strictly non-negative amount/count column (not signed numeric)",
+                        ctx,
                     )?;
                     if *sentinel_value >= 0.0 || !sentinel_value.is_finite() {
                         return Err(format!(
@@ -741,12 +843,14 @@ fn compile_intervention(
                 }
                 IngestOp::TzOffset { column, offset_hours } => {
                     let c = resolve_checked_col(
+                        inv,
                         t,
                         column,
                         "column",
                         "tz_offset column",
                         TableSpec::is_aux_timestamp_col,
                         "must be an auxiliary timestamp column (not created_at/updated_at)",
+                        ctx,
                     )?;
                     if !offset_hours.is_finite() || offset_hours.abs() < 1.0 {
                         return Err(format!(
@@ -763,12 +867,14 @@ fn compile_intervention(
                 }
                 IngestOp::RenameCategory { column, old_label, new_label } => {
                     let c = resolve_checked_col(
+                        inv,
                         t,
                         column,
                         "column",
                         "rename_category column",
                         TableSpec::is_categorical,
                         "must be categorical",
+                        ctx,
                     )?;
                     let val_int = inv
                         .resolve_val(&t.name, &c, old_label)
@@ -798,82 +904,186 @@ fn compile_intervention(
                     }
                     (require_window(30.0)?, IngestOp::DuplicateRow { rate: rate.clamp(0.1, 1.0) })
                 }
-                IngestOp::ReversalRow { amount_col, reversal_status, rate } => {
-                    if is_referenced {
-                        return Err(format!(
-                            "{ctx}: reversal_row table '{table}' is referenced by child tables; pick a leaf table"
-                        ));
-                    }
-                    let c = resolve_checked_col(
-                        t,
-                        amount_col,
-                        "amount_col",
-                        "reversal_row amount_col",
-                        TableSpec::is_non_negative_numeric_col,
-                        "must be a strictly non-negative amount/count column",
-                    )?;
-                    let status_int = match reversal_status.as_deref() {
-                        Some(raw_st) => {
-                            if !t.has_status {
-                                return Err(format!(
-                                    "{ctx}: reversal_row table '{table}' has no status column"
-                                ));
-                            }
-                            let resolved = inv
-                                .resolve_val(&t.name, STATUS_COL, raw_st)
-                                .ok_or_else(|| format!("{ctx}: unknown status '{raw_st}' on '{table}'"))?;
-                            Some(resolved)
-                        }
-                        None => None,
-                    };
-                    (
-                        require_window(30.0)?,
-                        IngestOp::ReversalRow {
-                            amount_col: c,
-                            reversal_status: status_int,
-                            rate: rate.clamp(0.1, 0.6),
-                        },
-                    )
-                }
             };
-            Ok(Intervention::IngestIncident {
+            Ok(WarehouseOp::IngestIncident {
                 table: t.name.clone(),
                 duration_days: compiled_dur,
                 op: compiled_op,
             })
         }
-        Intervention::LaunchTable { table, seed_rows } => {
-            let t = find_table(table)?;
-            Ok(Intervention::LaunchTable {
+        WarehouseOp::ChurnDim { table, selector, updates_per_entity, duration_days, fraction } => {
+            let t = find_table(spec, inv, table, ctx)?;
+            if t.scd_type != crate::warehouse::ScdType::Type2 {
+                return Err(format!("{ctx}: churn_dim table '{table}' is not an SCD-2 table"));
+            }
+            let sel = compile_selector(selector, t, spec, inv, known_cohorts, ctx)?;
+            Ok(WarehouseOp::ChurnDim {
+                table: t.name.clone(),
+                selector: sel,
+                updates_per_entity: (*updates_per_entity).clamp(1, 6),
+                duration_days: duration_days.clamp(1.0, 60.0),
+                fraction: fraction.clamp(0.05, 1.0),
+            })
+        }
+        WarehouseOp::BackfillTimestamp { table, column, lookback_days, fraction } => {
+            let t = find_table(spec, inv, table, ctx)?;
+            let c = inv
+                .resolve_col(&t.name, column)
+                .ok_or_else(|| format!("{ctx}: unknown backfill column '{column}' on '{table}'"))?;
+            let valid = (c == crate::warehouse::UPDATED_AT_COL
+                && t.scd_type == crate::warehouse::ScdType::Type1)
+                || t.is_aux_timestamp_col(&c);
+            if !valid {
+                return Err(format!(
+                    "{ctx}: backfill_timestamp column '{column}' on '{table}' must be updated_at (SCD-1) or an auxiliary timestamp column"
+                ));
+            }
+            Ok(WarehouseOp::BackfillTimestamp {
+                table: t.name.clone(),
+                column: c,
+                lookback_days: lookback_days.clamp(7.0, 120.0),
+                fraction: fraction.clamp(0.05, 1.0),
+            })
+        }
+        WarehouseOp::LeakTestAccounts {
+            cohort_id,
+            table,
+            count,
+            column,
+            prefix,
+            pin_block,
+            node_offsets,
+            category_overrides,
+            spread_days,
+        } => {
+            let cid = cohort_id.trim();
+            if cid.is_empty() {
+                return Err(format!("{ctx}: cohort_id must not be empty"));
+            }
+            let t = find_table(spec, inv, table, ctx)?;
+            if !matches!(t.role, Role::Entity | Role::Lookup | Role::Bridge) {
+                return Err(format!(
+                    "{ctx}: LeakTestAccounts target '{}' has role {} (expected entity/lookup/bridge)",
+                    t.name, t.role
+                ));
+            }
+            let c = resolve_checked_col(
+                inv,
+                t,
+                column,
+                "leak_test_accounts.column",
+                "leak_test_accounts column",
+                TableSpec::is_string_name_col,
+                "must be a display name or code string column",
+                ctx,
+            )?;
+            let pref = if prefix.trim().is_empty() { "qa_test".to_owned() } else { prefix.trim().to_owned() };
+            let offsets = compile_node_offsets(inv, t, node_offsets);
+            let cat_ov = compile_category_overrides(inv, t, category_overrides);
+            let n_top = t.top_weights.len().max(1);
+            let n_sub = t.sub_weights.len().max(1);
+            let pinned = pin_block.map(|(tb, sb)| (tb % n_top, sb % n_sub));
+            known_cohorts.insert(cid.to_owned());
+            Ok(WarehouseOp::LeakTestAccounts {
+                cohort_id: cid.to_owned(),
+                table: t.name.clone(),
+                count: (*count).clamp(1, MAX_COHORT_COUNT),
+                column: c,
+                prefix: pref,
+                pin_block: pinned,
+                node_offsets: offsets,
+                category_overrides: cat_ov,
+                spread_days: spread_days.clamp(0.0, 60.0),
+            })
+        }
+        WarehouseOp::JoinIncident { child_table, fk_column, duration_days, op } => {
+            let child_t = find_table(spec, inv, child_table, ctx)?;
+            let fk_int = inv
+                .resolve_col(&child_t.name, fk_column)
+                .ok_or_else(|| format!("{ctx}: unknown fk_column '{fk_column}' on '{}'", child_t.name))?;
+            let link = child_t
+                .links
+                .iter()
+                .find(|l| l.column_name() == fk_int)
+                .ok_or_else(|| {
+                    format!("{ctx}: column '{fk_column}' on '{}' is not a foreign key", child_t.name)
+                })?;
+            let parent_t = spec
+                .tables
+                .iter()
+                .find(|t| t.name == link.parent)
+                .ok_or_else(|| format!("{ctx}: parent table '{}' missing from spec", link.parent))?;
+            let require_window = |max_dur: f64| -> std::result::Result<Option<f64>, String> {
+                match duration_days {
+                    Some(d) if d.is_finite() && *d > 0.0 => Ok(Some(d.clamp(1.0, max_dur))),
+                    _ => Err(format!("{ctx}: join_incident requires positive duration_days")),
+                }
+            };
+            let (compiled_dur, compiled_op) = match op {
+                JoinOp::OrphanFk { rate } => {
+                    (require_window(60.0)?, JoinOp::OrphanFk { rate: rate.clamp(0.05, 0.8) })
+                }
+                JoinOp::HardDeleteParent { selector, fraction } => {
+                    let sel = compile_selector(selector, parent_t, spec, inv, known_cohorts, ctx)?;
+                    (
+                        None,
+                        JoinOp::HardDeleteParent { selector: sel, fraction: fraction.clamp(0.05, 0.5) },
+                    )
+                }
+                JoinOp::InactiveParentActivity { rate } => {
+                    if !parent_t.has_status {
+                        return Err(format!(
+                            "{ctx}: inactive_parent_activity parent '{}' has no status column",
+                            parent_t.name
+                        ));
+                    }
+                    (
+                        require_window(60.0)?,
+                        JoinOp::InactiveParentActivity { rate: rate.clamp(0.05, 0.8) },
+                    )
+                }
+            };
+            Ok(WarehouseOp::JoinIncident {
+                child_table: child_t.name.clone(),
+                fk_column: fk_int,
+                duration_days: compiled_dur,
+                op: compiled_op,
+            })
+        }
+        WarehouseOp::LaunchTable { table, seed_rows } => {
+            let t = find_table(spec, inv, table, ctx)?;
+            Ok(WarehouseOp::LaunchTable {
                 table: t.name.clone(),
                 seed_rows: seed_rows.map(|n| n.min(MAX_SEED_ROWS)),
             })
         }
-        Intervention::DeprecateTable { table, drop, drop_after_days } => {
-            let t = find_table(table)?;
-            Ok(Intervention::DeprecateTable {
+        WarehouseOp::DeprecateTable { table, drop, drop_after_days } => {
+            let t = find_table(spec, inv, table, ctx)?;
+            Ok(WarehouseOp::DeprecateTable {
                 table: t.name.clone(),
                 drop: *drop,
                 drop_after_days: clamp_drop_after(*drop, *drop_after_days),
             })
         }
-        Intervention::MigrateTable {
+        WarehouseOp::MigrateTable {
             from_table,
             to_table,
             overlap_days,
+            dual_write_dup_rate,
             drop_old,
             drop_after_days,
             seed_rows,
         } => {
-            let from_t = find_table(from_table)?;
-            let to_t = find_table(to_table)?;
+            let from_t = find_table(spec, inv, from_table, ctx)?;
+            let to_t = find_table(spec, inv, to_table, ctx)?;
             if from_t.name == to_t.name {
                 return Err(format!("{ctx}: MigrateTable from_table and to_table must differ"));
             }
-            Ok(Intervention::MigrateTable {
+            Ok(WarehouseOp::MigrateTable {
                 from_table: from_t.name.clone(),
                 to_table: to_t.name.clone(),
                 overlap_days: overlap_days.clamp(0.0, MAX_MIGRATION_OVERLAP_DAYS),
+                dual_write_dup_rate: dual_write_dup_rate.clamp(0.0, 1.0),
                 drop_old: *drop_old,
                 drop_after_days: clamp_drop_after(*drop_old, *drop_after_days),
                 seed_rows: seed_rows.map(|n| n.min(MAX_SEED_ROWS)),

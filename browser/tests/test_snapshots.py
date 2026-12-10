@@ -52,8 +52,7 @@ SIMHOUSE = _simhouse_command()
 
 def _simhouse(*args: str) -> None:
     assert SIMHOUSE is not None
-    env = {k: v for k, v in os.environ.items() if k != "OPENROUTER_API_KEY"}
-    subprocess.run([*SIMHOUSE, *args], check=True, capture_output=True, text=True, env=env)
+    subprocess.run([*SIMHOUSE, *args], check=True, capture_output=True, text=True)
 
 
 def _quote(name: str) -> str:
@@ -80,6 +79,10 @@ def _snapshot_sql(history: Path, table: dict[str, Any], as_of: str) -> str:
 @unittest.skipIf(
     SIMHOUSE is None,
     "simhouse binary unavailable (set SIMHOUSE_BIN or install cargo)",
+)
+@unittest.skipIf(
+    not os.environ.get("OPENROUTER_API_KEY"),
+    "OPENROUTER_API_KEY is required for simhouse generate",
 )
 class SimhouseSnapshotCrossCheck(unittest.TestCase):
     tmp: ClassVar[tempfile.TemporaryDirectory[str]]

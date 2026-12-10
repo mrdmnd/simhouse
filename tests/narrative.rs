@@ -12,8 +12,8 @@ use simhouse::causal::scm::SELF;
 use simhouse::generate::{GenerateOptions, generate};
 use simhouse::naming::{ChatModel, NameMode, Namer, NamingOutcome};
 use simhouse::narrative::{
-    BeatKind, Envelope, IngestOp, Intervention, LifecycleOp, LlmNarrativePlanner, NarrativeArc,
-    NarrativeBeat, NarrativeMode, NarrativeTimeline, Selector,
+    BeatKind, Envelope, IngestOp, Intervention, JoinOp, LifecycleOp, LlmNarrativePlanner, NarrativeArc,
+    NarrativeBeat, NarrativeMode, NarrativeTimeline, Selector, WarehouseOp, WorldOp,
 };
 use simhouse::rng::{Rng, Stream};
 use simhouse::sim::simulate_random_with_timeline;
@@ -100,15 +100,15 @@ fn fraud_ring_three_act_arc_causes_detectable_distribution_shift() {
         burst_offsets.insert(c.clone(), 1.8);
     }
 
-    let mut act3_ivs = vec![Intervention::ShiftNode {
+    let mut act3_ivs = vec![Intervention::World(WorldOp::ShiftNode {
         table: act.name.clone(),
         node: FAILURE.to_owned(),
         selector: Selector::Global,
         delta_z: 1.8,
         envelope: Envelope::Step,
-    }];
+    })];
     if let Some(ref c) = restate_col {
-        act3_ivs.push(Intervention::ShiftEdge {
+        act3_ivs.push(Intervention::World(WorldOp::ShiftEdge {
             table: act.name.clone(),
             target_node: FAILURE.to_owned(),
             source_scope: SELF.to_owned(),
@@ -116,7 +116,7 @@ fn fraud_ring_three_act_arc_causes_detectable_distribution_shift() {
             selector: Selector::Global,
             delta_weight: 1.5,
             envelope: Envelope::Step,
-        });
+        }));
     }
 
     let timeline = NarrativeTimeline {
@@ -136,24 +136,23 @@ fn fraud_ring_three_act_arc_causes_detectable_distribution_shift() {
                 description: "10 colluding entities spawn and burst activity.".to_owned(),
                 kind: BeatKind::Foreshadowing,
                 interventions: vec![
-                    Intervention::SpawnCohort {
+                    Intervention::World(WorldOp::SpawnCohort {
                         cohort_id: "fraud_ring".to_owned(),
                         table: ent_name.clone(),
                         count: 10,
                         pin_block: Some((0, 0)),
                         node_offsets: BTreeMap::new(),
                         category_overrides: BTreeMap::new(),
-                        name_prefix: None,
                         spread_days: 2.0,
-                    },
-                    Intervention::CohortActivity {
+                    }),
+                    Intervention::World(WorldOp::CohortActivity {
                         table: act.name.clone(),
                         source_cohort: "fraud_ring".to_owned(),
                         target_cohort: None,
                         extra_rows_per_day: 6.0,
                         duration_days: 20.0,
                         node_offsets: burst_offsets,
-                    },
+                    }),
                 ],
             },
             NarrativeBeat {
@@ -164,13 +163,13 @@ fn fraud_ring_three_act_arc_causes_detectable_distribution_shift() {
                 description: "All ring entities suspended and recent orders corrected.".to_owned(),
                 kind: BeatKind::Crisis,
                 interventions: vec![
-                    Intervention::MassLifecycle {
+                    Intervention::World(WorldOp::MassLifecycle {
                         table: ent_name.clone(),
                         selector: Selector::Cohort { cohort_id: "fraud_ring".to_owned() },
                         action: LifecycleOp::Deactivate,
                         fraction: 1.0,
-                    },
-                    Intervention::MassLifecycle {
+                    }),
+                    Intervention::World(WorldOp::MassLifecycle {
                         table: act.name.clone(),
                         selector: Selector::Cohort { cohort_id: "fraud_ring".to_owned() },
                         action: LifecycleOp::RestateRecent {
@@ -181,7 +180,7 @@ fn fraud_ring_three_act_arc_causes_detectable_distribution_shift() {
                             spread_days: 2.0,
                         },
                         fraction: 1.0,
-                    },
+                    }),
                 ],
             },
             NarrativeBeat {
@@ -275,11 +274,11 @@ fn plumbing_incident_delays_recording_and_preserves_snapshot_invariants() {
             title: "ETL collector outage".to_owned(),
             description: "Recording lag spikes by ~7 days for 15 days.".to_owned(),
             kind: BeatKind::Incident,
-            interventions: vec![Intervention::IngestIncident {
+            interventions: vec![Intervention::Warehouse(WarehouseOp::IngestIncident {
                 table: act.name.clone(),
                 duration_days: Some(15.0),
                 op: IngestOp::ExtraLag { mean_days: 7.0 },
-            }],
+            })],
         }],
     };
 
@@ -331,11 +330,11 @@ fn scale_rate_window_multiplies_arrivals_and_reverts() {
             title: "Holiday promo surge".to_owned(),
             description: "4x arrival rate for 30 days.".to_owned(),
             kind: BeatKind::Intervention,
-            interventions: vec![Intervention::ScaleRate {
+            interventions: vec![Intervention::World(WorldOp::ScaleRate {
                 table: act_name,
                 multiplier: 4.0,
                 envelope: Envelope::Window { duration_days: 30.0 },
-            }],
+            })],
         }],
     };
 
@@ -675,16 +674,15 @@ fn named_narrative_renders_public_cohorts_restate_and_parent_category_selectors(
                 title: "Spawn cohort".to_owned(),
                 description: "Spawn 4 entities".to_owned(),
                 kind: BeatKind::Foreshadowing,
-                interventions: vec![Intervention::SpawnCohort {
+                interventions: vec![Intervention::World(WorldOp::SpawnCohort {
                     cohort_id: "ring_pub".to_owned(),
                     table: ent_pub.clone(),
                     count: 4,
                     pin_block: None,
                     node_offsets: BTreeMap::new(),
                     category_overrides: BTreeMap::new(),
-                    name_prefix: None,
                     spread_days: 2.0,
-                }],
+                })],
             },
             NarrativeBeat {
                 id: "b2".to_owned(),
@@ -694,14 +692,14 @@ fn named_narrative_renders_public_cohorts_restate_and_parent_category_selectors(
                 description: "Targets parent category and restates activity column".to_owned(),
                 kind: BeatKind::Crisis,
                 interventions: vec![
-                    Intervention::ShiftNode {
+                    Intervention::World(WorldOp::ShiftNode {
                         table: act_pub.clone(),
                         node: act_num_pub.clone(),
                         selector: Selector::Category { column: ent_cat_pub.clone(), label: "A".to_owned() },
                         delta_z: 1.0,
                         envelope: Envelope::Step,
-                    },
-                    Intervention::MassLifecycle {
+                    }),
+                    Intervention::World(WorldOp::MassLifecycle {
                         table: act_pub.clone(),
                         selector: Selector::Global,
                         action: LifecycleOp::RestateRecent {
@@ -712,7 +710,7 @@ fn named_narrative_renders_public_cohorts_restate_and_parent_category_selectors(
                             spread_days: 2.0,
                         },
                         fraction: 1.0,
-                    },
+                    }),
                 ],
             },
         ],
@@ -789,11 +787,11 @@ fn launch_and_deprecate_table_enforce_leak_free_snapshots_and_event_bounds() {
                 title: "Deprecate legacy table".to_owned(),
                 description: "Freeze at day 40 and drop 25 days later".to_owned(),
                 kind: BeatKind::Intervention,
-                interventions: vec![Intervention::DeprecateTable {
+                interventions: vec![Intervention::Warehouse(WarehouseOp::DeprecateTable {
                     table: deprecate_name.clone(),
                     drop: true,
                     drop_after_days: Some(25.0),
-                }],
+                })],
             },
             NarrativeBeat {
                 id: "b_launch".to_owned(),
@@ -802,10 +800,10 @@ fn launch_and_deprecate_table_enforce_leak_free_snapshots_and_event_bounds() {
                 title: "Launch new table".to_owned(),
                 description: "Introduce dormant table with 4 seed rows".to_owned(),
                 kind: BeatKind::Intervention,
-                interventions: vec![Intervention::LaunchTable {
+                interventions: vec![Intervention::Warehouse(WarehouseOp::LaunchTable {
                     table: launch_name.clone(),
                     seed_rows: Some(4),
-                }],
+                })],
             },
         ],
     };
@@ -933,14 +931,15 @@ fn migrate_table_supports_overlap_dual_write_cutover_and_public_rendering() {
             title: "Launch v2 with 20d overlap".to_owned(),
             description: "Dual-write days 40-60, freeze at day 60, drop at day 75".to_owned(),
             kind: BeatKind::Intervention,
-            interventions: vec![Intervention::MigrateTable {
+            interventions: vec![Intervention::Warehouse(WarehouseOp::MigrateTable {
                 from_table: from_pub.clone(),
                 to_table: to_pub.clone(),
                 overlap_days: 20.0,
+                dual_write_dup_rate: 0.5,
                 drop_old: true,
                 drop_after_days: Some(15.0),
                 seed_rows: Some(3),
-            }],
+            })],
         }],
     };
 
@@ -1008,8 +1007,9 @@ fn migrate_table_supports_overlap_dual_write_cutover_and_public_rendering() {
     assert!(recorded.contains(&("deprecate_table", from_pub.as_str())));
     assert!(recorded.contains(&("drop_table", from_pub.as_str())));
 
-    // Manifest renders public names and tracks lifecycle stats.
+    // Manifest renders public names, explicit domain, and tracks lifecycle stats.
     let iv0 = &result.config["narrative"]["beats"][0]["interventions"][0];
+    assert_eq!(iv0["domain"], "warehouse");
     assert_eq!(iv0["type"], "migrate_table");
     assert_eq!(iv0["from_table"], from_pub);
     assert_eq!(iv0["to_table"], to_pub);
@@ -1047,7 +1047,10 @@ fn schema_lifecycle_validator_rejects_unsafe_fk_launch_and_drop() {
             title: "Bad parent launch".to_owned(),
             description: "Parent launches after active child".to_owned(),
             kind: BeatKind::Intervention,
-            interventions: vec![Intervention::LaunchTable { table: parent_name.clone(), seed_rows: None }],
+            interventions: vec![Intervention::Warehouse(WarehouseOp::LaunchTable {
+                table: parent_name.clone(),
+                seed_rows: None,
+            })],
         }],
     };
     assert!(simhouse::narrative::compile_timeline_from_public(&bad_launch, &spec, &names, 120.0).is_err());
@@ -1062,11 +1065,11 @@ fn schema_lifecycle_validator_rejects_unsafe_fk_launch_and_drop() {
             title: "Bad parent drop".to_owned(),
             description: "Parent drops while child stays active".to_owned(),
             kind: BeatKind::Intervention,
-            interventions: vec![Intervention::DeprecateTable {
+            interventions: vec![Intervention::Warehouse(WarehouseOp::DeprecateTable {
                 table: parent_name,
                 drop: true,
                 drop_after_days: None,
-            }],
+            })],
         }],
     };
     assert!(simhouse::narrative::compile_timeline_from_public(&bad_drop, &spec, &names, 120.0).is_err());
@@ -1082,11 +1085,11 @@ fn schema_lifecycle_validator_rejects_unsafe_fk_launch_and_drop() {
                 title: "Too early".to_owned(),
                 description: "ScaleRate before launch".to_owned(),
                 kind: BeatKind::Foreshadowing,
-                interventions: vec![Intervention::ScaleRate {
+                interventions: vec![Intervention::World(WorldOp::ScaleRate {
                     table: leaf_name.clone(),
                     multiplier: 2.0,
                     envelope: Envelope::Step,
-                }],
+                })],
             },
             NarrativeBeat {
                 id: "b2".to_owned(),
@@ -1095,11 +1098,178 @@ fn schema_lifecycle_validator_rejects_unsafe_fk_launch_and_drop() {
                 title: "Launch".to_owned(),
                 description: "Launch later".to_owned(),
                 kind: BeatKind::Intervention,
-                interventions: vec![Intervention::LaunchTable { table: leaf_name, seed_rows: None }],
+                interventions: vec![Intervention::Warehouse(WarehouseOp::LaunchTable {
+                    table: leaf_name,
+                    seed_rows: None,
+                })],
             },
         ],
     };
     assert!(
         simhouse::narrative::compile_timeline_from_public(&bad_pre_launch, &spec, &names, 120.0).is_err()
+    );
+}
+
+#[test]
+fn multitable_world_and_warehouse_join_ops_execute_cleanly() {
+    let seed = 101;
+    let prior = WorldPrior::default();
+    let spec = calibrated_spec(seed, &prior);
+    let names = simhouse::naming::neutral_map(&spec).expect("neutral map");
+
+    // Pick a (child, parent) edge where child has arrivals and parent is an entity with status.
+    let (child_idx, link_idx, parent_idx) = spec
+        .tables
+        .iter()
+        .enumerate()
+        .find_map(|(ci, child)| {
+            if child.rows_per_day <= 0.0 {
+                return None;
+            }
+            child.links.iter().enumerate().find_map(|(li, link)| {
+                let pi = spec.tables.iter().position(|t| t.name == link.parent)?;
+                let p = &spec.tables[pi];
+                (p.role == Role::Entity && p.has_status && !p.scm.nodes.is_empty()).then_some((ci, li, pi))
+            })
+        })
+        .expect("child->entity edge");
+
+    let child_name = spec.tables[child_idx].name.clone();
+    let fk_col = spec.tables[child_idx].links[link_idx].column_name();
+    let parent_name = spec.tables[parent_idx].name.clone();
+    let parent_node = spec.tables[parent_idx].scm.nodes[0].name.clone();
+
+    let mut offsets = BTreeMap::new();
+    offsets.insert(parent_node, 1.5);
+
+    let timeline = NarrativeTimeline {
+        arcs: vec![NarrativeArc {
+            id: "arc_multi".to_owned(),
+            title: "Cross-table world & join ops".to_owned(),
+            theme: "multitable".to_owned(),
+            summary: "Perturb parents, shift linking, deactivate parents, and inject join incidents."
+                .to_owned(),
+        }],
+        beats: vec![
+            NarrativeBeat {
+                id: "b_world_multi".to_owned(),
+                arc_id: "arc_multi".to_owned(),
+                day: 25.0,
+                title: "Parent shock & linking shift".to_owned(),
+                description: "Perturb live parents and weaken block homophily on the join edge.".to_owned(),
+                kind: BeatKind::Intervention,
+                interventions: vec![
+                    Intervention::World(WorldOp::PerturbEntities {
+                        table: parent_name.clone(),
+                        selector: Selector::Global,
+                        node_offsets: offsets,
+                        fraction: 0.5,
+                    }),
+                    Intervention::World(WorldOp::ShiftLinking {
+                        child_table: child_name.clone(),
+                        fk_column: fk_col.clone(),
+                        delta_stay_top: -0.4,
+                        delta_stay_sub: -0.4,
+                        envelope: Envelope::Step,
+                    }),
+                    Intervention::World(WorldOp::MassLifecycle {
+                        table: parent_name.clone(),
+                        selector: Selector::Global,
+                        action: LifecycleOp::Deactivate,
+                        fraction: 0.3,
+                    }),
+                ],
+            },
+            NarrativeBeat {
+                id: "b_join_orphan".to_owned(),
+                arc_id: "arc_multi".to_owned(),
+                day: 40.0,
+                title: "Orphan FK & ghost activity on inactive parents".to_owned(),
+                description: "Inject unmatched FKs and activity attached to deactivated parents.".to_owned(),
+                kind: BeatKind::Incident,
+                interventions: vec![
+                    Intervention::Warehouse(WarehouseOp::JoinIncident {
+                        child_table: child_name.clone(),
+                        fk_column: fk_col.clone(),
+                        duration_days: Some(25.0),
+                        op: JoinOp::OrphanFk { rate: 0.5 },
+                    }),
+                    Intervention::Warehouse(WarehouseOp::JoinIncident {
+                        child_table: child_name.clone(),
+                        fk_column: fk_col.clone(),
+                        duration_days: Some(25.0),
+                        op: JoinOp::InactiveParentActivity { rate: 0.5 },
+                    }),
+                ],
+            },
+            NarrativeBeat {
+                id: "b_join_hard_delete".to_owned(),
+                arc_id: "arc_multi".to_owned(),
+                day: 70.0,
+                title: "Parent hard-delete purge without cascade".to_owned(),
+                description: "Hard-delete a slice of live parents leaving existing children dangling."
+                    .to_owned(),
+                kind: BeatKind::Incident,
+                interventions: vec![Intervention::Warehouse(WarehouseOp::JoinIncident {
+                    child_table: child_name.clone(),
+                    fk_column: fk_col.clone(),
+                    duration_days: None,
+                    op: JoinOp::HardDeleteParent { selector: Selector::Global, fraction: 0.25 },
+                })],
+            },
+        ],
+    };
+
+    let compiled =
+        simhouse::narrative::compile_timeline_from_public(&timeline, &spec, &names, 120.0).expect("compile");
+    let res = simulate_random_with_timeline(spec, seed, common::start(), common::day(120.0), &compiled, None)
+        .expect("simulate multitable ops");
+    check_two_clock_invariants(&res);
+
+    let fk_col_idx = res.schema.tables[child_idx].index(&fk_col).expect("fk col idx");
+
+    // 1. OrphanFk produced `-1` FK values during [40, 65).
+    let orphan_inserts = res
+        .events
+        .iter()
+        .filter(|e| {
+            e.table == child_idx
+                && e.op == Op::Insert
+                && (40.0..65.0).contains(&e.occurred_at.days_since(common::start()))
+                && e.row[fk_col_idx].as_i64() == Some(-1)
+        })
+        .count();
+    assert!(orphan_inserts > 0, "expected OrphanFk to emit -1 foreign keys during incident window");
+
+    // 2. HardDeleteParent emitted Delete events on parent_idx at day 70.
+    let parent_deletes = res
+        .events
+        .iter()
+        .filter(|e| e.table == parent_idx && e.op == Op::Delete && e.occurred_at >= common::day(70.0))
+        .count();
+    assert!(parent_deletes > 0, "expected HardDeleteParent to emit Delete events on parent table");
+
+    // 3. InactiveParentActivity attached child rows to deactivated parents.
+    let status_idx = res.schema.tables[parent_idx].index("status").expect("parent status");
+    let pkey_idx = res.schema.tables[parent_idx].pkey_index();
+    let final_state = replay(&res.events, &res.schema, common::day(120.0));
+    let inactive_parent_ids: std::collections::HashSet<i64> = final_state[parent_idx]
+        .iter()
+        .filter(|r| r[status_idx].as_str() == Some("inactive"))
+        .filter_map(|r| r[pkey_idx].as_i64())
+        .collect();
+    let ghost_children = res
+        .events
+        .iter()
+        .filter(|e| {
+            e.table == child_idx
+                && e.op == Op::Insert
+                && (40.0..65.0).contains(&e.occurred_at.days_since(common::start()))
+                && e.row[fk_col_idx].as_i64().is_some_and(|fk| inactive_parent_ids.contains(&fk))
+        })
+        .count();
+    assert!(
+        ghost_children > 0,
+        "expected InactiveParentActivity to attach child rows to inactive parents"
     );
 }

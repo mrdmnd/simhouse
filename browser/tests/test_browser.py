@@ -11,7 +11,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, ClassVar
-from unittest import mock
 
 from simhouse_browser.backend import (
     SimhouseBrowser,
@@ -509,11 +508,12 @@ class SimhouseBrowserUnitTests(unittest.TestCase):
 
 @unittest.skipIf(find_simhouse_command() is None, "simhouse binary/cargo unavailable")
 class SimhouseLiveGeneratorBrowserTests(unittest.TestCase):
+    @unittest.skipIf(
+        not os.environ.get("OPENROUTER_API_KEY"),
+        "OPENROUTER_API_KEY is required for simhouse generate",
+    )
     def test_generated_world_matches_browser_replay(self) -> None:
-        with (
-            mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}),
-            tempfile.TemporaryDirectory(prefix="simhouse-browser-live-") as tmp,
-        ):
+        with tempfile.TemporaryDirectory(prefix="simhouse-browser-live-") as tmp:
             out = Path(tmp) / "random-world"
             generate_simhouse_world(
                 out,
@@ -524,7 +524,8 @@ class SimhouseLiveGeneratorBrowserTests(unittest.TestCase):
             browser = SimhouseBrowser(out)
             wid = out.name
             world = browser.get_world(wid)
-            self.assertEqual(world["domain"], "random")
+            self.assertTrue(world["domain"])
+            self.assertIsNotNone(world["narrative"])
             self.assertGreater(world["n_events"], 0)
             self.assertEqual(len(world["tables"]), 6)
 

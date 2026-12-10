@@ -557,11 +557,6 @@ def find_simhouse_command() -> list[str] | None:
     return None
 
 
-NarrativeMode = Literal["off", "planned"]
-
-NARRATIVE_MODES: tuple[NarrativeMode, ...] = ("off", "planned")
-
-
 def generate_simhouse_world(
     out_dir: Path,
     *,
@@ -569,7 +564,6 @@ def generate_simhouse_world(
     days: float = 180.0,
     tables: int | None = None,
     llm_model: str | None = None,
-    narrative: NarrativeMode = "off",
     start: str | None = None,
     overwrite: bool = True,
 ) -> Path:
@@ -582,10 +576,6 @@ def generate_simhouse_world(
         )
     if days <= 0 or not math.isfinite(days):
         raise SimhouseBrowserError("days must be a positive finite number")
-    if narrative not in NARRATIVE_MODES:
-        raise SimhouseBrowserError(
-            f"Unknown narrative mode {narrative!r}; expected one of {', '.join(NARRATIVE_MODES)}"
-        )
 
     args = [
         *cmd,
@@ -603,8 +593,6 @@ def generate_simhouse_world(
         args.extend(["--tables", str(tables)])
     if llm_model:
         args.extend(["--llm-model", llm_model])
-    if narrative != "off":
-        args.extend(["--narrative", narrative])
     if start:
         args.extend(["--start", start])
 
@@ -645,7 +633,6 @@ class SimhouseBrowser:
         days: float = 180.0,
         tables: int | None = None,
         llm_model: str | None = None,
-        narrative: NarrativeMode = "off",
         start: str | None = None,
     ) -> WorldEntry:
         if self._temp_dir is None:
@@ -659,7 +646,6 @@ class SimhouseBrowser:
             days=days,
             tables=tables,
             llm_model=llm_model,
-            narrative=narrative,
             start=start,
             overwrite=True,
         )

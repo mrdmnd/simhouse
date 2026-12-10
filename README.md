@@ -5,9 +5,8 @@ Synthetic relational-database simulator with leak-free point-in-time snapshots, 
 ## Repository Layout
 
 - `src/`, `tests/`, `examples/`, `Cargo.toml` — Rust simulator, causal SCM engine, narrative IR compiler/planner, and `evalgen` CLI (`simhouse`).
-- `python/` — PyO3 / `maturin` Python library (`simhouse`) exposing `World`, `Snapshot`, `SnapshotDiff`, and `generate()` with zero-disk Arrow IPC + DuckDB SQL.
+- `python/` — PyO3 / `maturin` Python library (`simhouse`) exposing `World`, `Snapshot`, and `SnapshotDiff` with zero-disk Arrow IPC + DuckDB SQL.
 - `browser/` — Standalone Python DuckDB time-travel browser (`simhouse-browser`) for inspecting worlds, narrative timelines, and eval tasks.
-- `docs/` — Technical paper (`simhouse-paper.pdf`) and Track 1 (Forecast) / Track 2 (Analytical) eval design docs.
 
 ## Quickstart
 
@@ -22,8 +21,7 @@ uv venv && uv pip install maturin duckdb pyarrow
 ```python
 import simhouse
 
-world = simhouse.generate(seed=42, tables=8, days=180.0)
-# or: world = simhouse.World.open(".cache/world_14t")
+world = simhouse.World.open(".cache/world_14t")
 
 early = world.snapshot(day=60)
 late = world.snapshot(day=150)
@@ -46,8 +44,8 @@ cargo test
 ### Generate a world & compile analytical tasks
 
 ```bash
-./target/release/simhouse generate --out .cache/world_14t --tables 14 --days 240 --seed 42 --narrative planned
-./target/release/simhouse evalgen analytical --world .cache/world_14t --anchor-frac 0.95
+./target/release/simhouse generate --out .cache/world_14t --tables 14 --days 240 --seed 42
+./target/release/simhouse evalgen .cache/world_14t --kind analytical --anchor-frac 0.95 --until propose
 ```
 
 ### Run the DuckDB time-travel browser

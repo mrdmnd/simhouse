@@ -9,7 +9,7 @@ use clap::Args;
 use simhouse::batch::{BatchOptions, generate_many};
 use simhouse::error::invalid;
 use simhouse::generate::{GenerateOptions, default_start, generate};
-use simhouse::llm::{OpenRouterChat, has_api_key};
+use simhouse::llm::OpenRouterChat;
 use simhouse::naming::{LlmNamer, NameMode, Namer, default_cache_dir};
 use simhouse::narrative::{
     LlmNarrativePlanner, NarrativeMode, NarrativePlanner, default_narrative_cache_dir,
@@ -45,13 +45,9 @@ struct WorldArgs {
     #[arg(long)]
     tables: Option<usize>,
     /// `OpenRouter` model slug for schema naming and planned narrative (default: $`SIMHOUSE_LLM_MODEL`
-    /// or openai/gpt-6-luna). LLM naming activates automatically when set or when $`OPENROUTER_API_KEY`
-    /// is present in the environment.
+    /// or openai/gpt-6-luna).
     #[arg(long)]
     llm_model: Option<String>,
-    /// Narrative distribution-shift mode (off, planned).
-    #[arg(long, value_enum, default_value_t = NarrativeMode::Off)]
-    narrative: NarrativeMode,
     /// Simulation start timestamp (ISO-8601 UTC).
     #[arg(long, value_parser = parse_time)]
     start: Option<Ts>,
@@ -63,37 +59,32 @@ struct WorldArgs {
 }
 
 struct LlmClients {
-    namer: Option<LlmNamer<OpenRouterChat>>,
-    planner: Option<LlmNarrativePlanner<OpenRouterChat>>,
+    namer: LlmNamer<OpenRouterChat>,
+    planner: LlmNarrativePlanner<OpenRouterChat>,
 }
 
 impl WorldArgs {
     fn build_clients(&self) -> Result<LlmClients> {
-        let use_llm_naming = self.llm_model.is_some() || has_api_key();
-        let namer = if use_llm_naming {
-            Some(LlmNamer::new(OpenRouterChat::new(self.llm_model.clone())?, Some(default_cache_dir())))
-        } else {
-            None
-        };
-        let planner = if self.narrative == NarrativeMode::Planned {
-            Some(LlmNarrativePlanner::new(
+        Ok(LlmClients {
+            namer: LlmNamer::new(
+                OpenRouterChat::new(self.llm_model.clone())?,
+                Some(default_cache_dir()),
+            ),
+            planner: LlmNarrativePlanner::new(
                 OpenRouterChat::new(self.llm_model.clone())?,
                 Some(default_narrative_cache_dir()),
-            ))
-        } else {
-            None
-        };
-        Ok(LlmClients { namer, planner })
+            ),
+        })
     }
 
     fn generate_options<'a>(&self, clients: &'a LlmClients) -> GenerateOptions<'a> {
         GenerateOptions {
             n_tables: self.tables,
             prior: None,
-            namer: clients.namer.as_ref().map(|n| n as &dyn Namer),
-            names: if clients.namer.is_some() { NameMode::Named } else { NameMode::Neutral },
-            narrative_mode: self.narrative,
-            narrative_planner: clients.planner.as_ref().map(|p| p as &dyn NarrativePlanner),
+            namer: Some(&clients.namer as &dyn Namer),
+            names: NameMode::Named,
+            narrative_mode: NarrativeMode::Planned,
+            narrative_planner: Some(&clients.planner as &dyn NarrativePlanner),
             narrative_timeline: None,
             start: self.start(),
             days: self.days,

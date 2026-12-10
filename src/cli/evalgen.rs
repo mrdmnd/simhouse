@@ -1,4 +1,4 @@
-//! Evaluation commands: `propose`, `audit`, `calibrate`, `run`.
+//! Evaluation commands: `evalgen`, `run`.
 
 use std::fs;
 use std::io::Write as _;
@@ -23,11 +23,21 @@ use simhouse::time::Ts;
 use simhouse::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum ProposeKind {
+enum TrackKind {
     Forecast,
-    /// Deterministic Narrative-IR silent-trap analytical tasks (0 LLM calls).
+    /// Deterministic Narrative-IR silent-trap analytical tasks (followed by audit & calibration).
     Analytical,
     Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+enum EvalStage {
+    /// Stop after proposing tasks (0 LLM calls for analytical).
+    Propose,
+    /// Stop after Solvability Audit (analytical only).
+    Audit,
+    /// Run full pipeline through multi-model panel calibration (default).
+    Calibrate,
 }
 
 fn open_world_with_snapshots(path: &Path) -> Result<(World, Vec<SnapshotMount>)> {
@@ -35,7 +45,7 @@ fn open_world_with_snapshots(path: &Path) -> Result<(World, Vec<SnapshotMount>)>
     let mounts = discover_snapshots(path)?;
     if mounts.is_empty() {
         return Err(Error::EvalGen(format!(
-            "no snapshots found under {}; run `simhouse propose` first",
+            "no snapshots found under {}; run `simhouse evalgen` first",
             path.join("snapshots").display()
         )));
     }
@@ -43,12 +53,15 @@ fn open_world_with_snapshots(path: &Path) -> Result<(World, Vec<SnapshotMount>)>
 }
 
 #[derive(Args)]
-pub(super) struct ProposeArgs {
+pub(super) struct EvalgenArgs {
     /// Path to a generated world directory.
     world: PathBuf,
-    /// Which evaluation track(s) to propose.
-    #[arg(long, value_enum, default_value_t = ProposeKind::Both)]
-    kind: ProposeKind,
+    /// Which evaluation track(s) to generate.
+    #[arg(long, value_enum, default_value_t = TrackKind::Both)]
+    kind: TrackKind,
+    /// Last analytical pipeline stage to execute (`propose`, `audit`, or `calibrate`).
+    #[arg(long, value_enum, default_value_t = EvalStage::Calibrate)]
+    until: EvalStage,
     /// Target number of tasks per track.
     #[arg(long, default_value_t = 5)]
     count: usize,
@@ -61,25 +74,45 @@ pub(super) struct ProposeArgs {
     /// Default forecast horizon in days (Track 1).
     #[arg(long, default_value_t = 30.0)]
     horizon_days: f64,
-    /// `OpenRouter` model slug (default: `$SIMHOUSE_EVALGEN_MODEL`, `$SIMHOUSE_LLM_MODEL`, or
-    /// `openai/gpt-6.2-sol`).
+    /// `OpenRouter` model slug for forecast proposer & Solvability Audit verifier
+    /// (default: `$SIMHOUSE_EVALGEN_MODEL`, `$SIMHOUSE_LLM_MODEL`, or `openai/gpt-6.2-sol`).
     #[arg(long)]
     llm_model: Option<String>,
+    /// Comma-separated `OpenRouter` frontier model slugs for panel calibration
+    /// (default: `$SIMHOUSE_PANEL_MODELS` or
+    /// `openai/gpt-6.2-sol,anthropic/claude-sonnet-5.5,google/gemini-4-hydrogen,x-ai/grok-4.7`).
+    #[arg(long)]
+    panel_models: Option<String>,
+    /// Independent hinted verifier trials per task in Solvability Audit.
+    #[arg(long, default_value_t = 2)]
+    trials: usize,
+    /// Independent blind solver rollouts per model per task in panel calibration.
+    #[arg(long, default_value_t = 3)]
+    rollouts: usize,
+    /// Maximum tool-calling turns per solver/verifier rollout.
+    #[arg(long, default_value_t = 12)]
+    max_turns: usize,
     /// Reasoning effort sent to `OpenRouter` (default: `medium`).
     #[arg(long, value_enum, default_value_t = ReasoningEffort::Medium)]
     reasoning: ReasoningEffort,
+    /// Minimum aggregate panel pass rate for the calibrated band (default: 0.01 for `(0%, 100%)`).
+    #[arg(long, default_value_t = 0.01)]
+    min_pass_rate: f64,
+    /// Maximum aggregate panel pass rate for the calibrated band (default: 0.99 for `(0%, 100%)`).
+    #[arg(long, default_value_t = 0.99)]
+    max_pass_rate: f64,
     /// Output directory (default: `<world>/evals`).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Overwrite existing snapshots if re-materializing.
+    /// Overwrite existing snapshots and re-run stages even if their output files already exist.
     #[arg(long)]
     overwrite: bool,
 }
 
-pub(super) fn cmd_propose(args: &ProposeArgs) -> Result<()> {
+pub(super) fn cmd_evalgen(args: &EvalgenArgs) -> Result<()> {
     let world = World::open(&args.world)?;
     let mut mounts = discover_snapshots(&args.world)?;
-    if mounts.is_empty() {
+    if mounts.is_empty() || args.overwrite {
         let total_days = world.end().days_since(world.start()).max(1.0);
         let anchor_day = (total_days * args.anchor_frac.clamp(0.1, 1.0)).max(1.0);
         let n_snaps = args.snapshots.max(1);
@@ -94,181 +127,150 @@ pub(super) fn cmd_propose(args: &ProposeArgs) -> Result<()> {
     let sql = DuckDbExecutor::default();
     let effort = Some(args.reasoning);
 
-    if matches!(args.kind, ProposeKind::Forecast | ProposeKind::Both) {
-        let chat = openrouter_evalgen_chat(args.llm_model.clone())?;
-        let proposer = ForecastProposer::new(
-            chat,
-            ForecastProposerConfig {
-                target_tasks: args.count,
-                default_horizon_days: args.horizon_days,
-                reasoning_effort: effort,
-                cache_dir: Some(default_evalgen_cache_dir()),
-                ..ForecastProposerConfig::default()
-            },
-        );
-        let outcome = proposer.propose(&world, &mounts, &sql)?;
+    if matches!(args.kind, TrackKind::Forecast | TrackKind::Both) {
         let path = out_root.join("forecast").join("proposals.json");
-        write_atomic_json(&path, &outcome)?;
-        println!(
-            "Proposed {} forecast task(s) with {} in {} turn(s) ({} SQL queries) -> {}",
-            outcome.tasks.len(),
-            outcome.model,
-            outcome.turns,
-            outcome.sql_queries_executed,
-            path.display()
-        );
+        if path.is_file() && !args.overwrite {
+            println!("Reusing existing forecast proposals -> {}", path.display());
+        } else {
+            let chat = openrouter_evalgen_chat(args.llm_model.clone())?;
+            let proposer = ForecastProposer::new(
+                chat,
+                ForecastProposerConfig {
+                    target_tasks: args.count,
+                    default_horizon_days: args.horizon_days,
+                    reasoning_effort: effort,
+                    cache_dir: Some(default_evalgen_cache_dir()),
+                    ..ForecastProposerConfig::default()
+                },
+            );
+            let outcome = proposer.propose(&world, &mounts, &sql)?;
+            write_atomic_json(&path, &outcome)?;
+            println!(
+                "Proposed {} forecast task(s) with {} in {} turn(s) ({} SQL queries) -> {}",
+                outcome.tasks.len(),
+                outcome.model,
+                outcome.turns,
+                outcome.sql_queries_executed,
+                path.display()
+            );
+        }
     }
 
-    if matches!(args.kind, ProposeKind::Analytical | ProposeKind::Both) {
+    if matches!(args.kind, TrackKind::Analytical | TrackKind::Both) {
+        run_analytical_pipeline(&world, &mounts, &sql, &out_root.join("analytical"), args)?;
+    }
+
+    Ok(())
+}
+
+fn run_analytical_pipeline(
+    world: &World,
+    mounts: &[SnapshotMount],
+    sql: &DuckDbExecutor,
+    analytical_dir: &Path,
+    args: &EvalgenArgs,
+) -> Result<()> {
+    let effort = Some(args.reasoning);
+
+    // Stage 1: Deterministic IR proposal (0 LLM calls).
+    let proposals_path = analytical_dir.join("proposals.json");
+    let proposals: AnalyticalProposalOutcome = if proposals_path.is_file() && !args.overwrite {
+        let loaded: AnalyticalProposalOutcome = serde_json::from_str(&fs::read_to_string(&proposals_path)?)?;
+        println!(
+            "Reusing {} proposed analytical task(s) from {}",
+            loaded.tasks.len(),
+            proposals_path.display()
+        );
+        loaded
+    } else {
         let ir = compile_ir_analytical_tasks(
-            &world,
-            &mounts,
-            &sql,
+            world,
+            mounts,
+            sql,
             &IrTaskGenConfig { max_tasks: args.count, ..IrTaskGenConfig::default() },
         )?;
         let outcome =
             AnalyticalProposalOutcome { model: "deterministic|narrative_ir".to_owned(), tasks: ir.tasks };
-        let path = out_root.join("analytical").join("proposals.json");
-        write_atomic_json(&path, &outcome)?;
+        write_atomic_json(&proposals_path, &outcome)?;
         println!(
             "Compiled {} IR analytical task(s) (0 LLM calls) -> {}",
             outcome.tasks.len(),
-            path.display()
+            proposals_path.display()
         );
         for reason in &ir.skipped_reasons {
             println!("  [skipped] {reason}");
         }
-    }
-
-    Ok(())
-}
-
-#[derive(Args)]
-pub(super) struct AuditArgs {
-    /// Path to a generated world directory.
-    world: PathBuf,
-    /// Path to proposed analytical tasks JSON (default: `<world>/evals/analytical/proposals.json`).
-    #[arg(long)]
-    proposals: Option<PathBuf>,
-    /// `OpenRouter` model slug for the Solvability Audit hinted verifier.
-    #[arg(long)]
-    llm_model: Option<String>,
-    /// Independent hinted verifier trials per task.
-    #[arg(long, default_value_t = 2)]
-    trials: usize,
-    /// Maximum tool-calling turns per verifier rollout.
-    #[arg(long, default_value_t = 12)]
-    max_turns: usize,
-    /// Reasoning effort sent to `OpenRouter` (default: `medium`).
-    #[arg(long, value_enum, default_value_t = ReasoningEffort::Medium)]
-    reasoning: ReasoningEffort,
-    /// Output path (default: `<world>/evals/analytical/audited.json`).
-    #[arg(long)]
-    out: Option<PathBuf>,
-}
-
-pub(super) fn cmd_audit(args: &AuditArgs) -> Result<()> {
-    let (world, mounts) = open_world_with_snapshots(&args.world)?;
-    let analytical_dir = args.world.join("evals").join("analytical");
-    let proposals_path = args.proposals.clone().unwrap_or_else(|| analytical_dir.join("proposals.json"));
-    let proposals: AnalyticalProposalOutcome = serde_json::from_str(&fs::read_to_string(&proposals_path)?)?;
-
-    let chat = openrouter_evalgen_chat(args.llm_model.clone())?;
-    let sql = DuckDbExecutor::default();
-    let effort = Some(args.reasoning);
-    let cfg = AuditConfig {
-        verifier_trials: args.trials,
-        solver: AnalyticalSolverConfig {
-            max_turns: args.max_turns,
-            reasoning_effort: effort,
-            ..AnalyticalSolverConfig::default()
-        },
+        outcome
     };
 
-    let outcome = audit_analytical_batch(&world, &mounts, &sql, &proposals.tasks, &chat, &cfg)?;
-    let out_path = args.out.clone().unwrap_or_else(|| analytical_dir.join("audited.json"));
-    write_atomic_json(&out_path, &outcome)?;
+    if args.until < EvalStage::Audit || proposals.tasks.is_empty() {
+        return Ok(());
+    }
 
-    println!(
-        "Audited {} analytical task(s) -> {} passed Solvability Audit ({})",
-        outcome.reports.len(),
-        outcome.passed_tasks.len(),
-        out_path.display()
-    );
-    for rep in &outcome.reports {
+    // Stage 2: Solvability Audit (hinted blind-reproducibility filter).
+    let audited_path = analytical_dir.join("audited.json");
+    let audited: AuditBatchOutcome = if audited_path.is_file() && !args.overwrite {
+        let loaded: AuditBatchOutcome = serde_json::from_str(&fs::read_to_string(&audited_path)?)?;
         println!(
-            "  {:<8} {:>2}/{:<2} [{}]",
-            rep.task_id,
-            rep.verifier_passes,
-            rep.verifier_trials,
-            if rep.passed { "PASS" } else { "REJECT" }
+            "Reusing {} audited analytical task(s) from {}",
+            loaded.passed_tasks.len(),
+            audited_path.display()
         );
-    }
-    Ok(())
-}
-
-#[derive(Args)]
-pub(super) struct CalibrateArgs {
-    /// Path to a generated world directory.
-    world: PathBuf,
-    /// Path to proposed analytical tasks JSON (default: `<world>/evals/analytical/proposals.json`).
-    #[arg(long)]
-    proposals: Option<PathBuf>,
-    /// Comma-separated `OpenRouter` frontier model slugs (default: `$SIMHOUSE_PANEL_MODELS` or
-    /// `openai/gpt-6.2-sol,anthropic/claude-sonnet-5.5,google/gemini-4-hydrogen,x-ai/grok-4.7`).
-    #[arg(long)]
-    panel_models: Option<String>,
-    /// Independent solver rollouts per model per task.
-    #[arg(long, default_value_t = 3)]
-    rollouts: usize,
-    /// Maximum tool-calling turns per solver rollout.
-    #[arg(long, default_value_t = 12)]
-    max_turns: usize,
-    /// Reasoning effort sent to `OpenRouter` panel models (default: `medium`).
-    #[arg(long, value_enum, default_value_t = ReasoningEffort::Medium)]
-    reasoning: ReasoningEffort,
-    /// Minimum aggregate panel pass rate for the calibrated band (default: 0.01 for `(0%, 100%)`).
-    #[arg(long, default_value_t = 0.01)]
-    min_pass_rate: f64,
-    /// Maximum aggregate panel pass rate for the calibrated band (default: 0.99 for `(0%, 100%)`).
-    #[arg(long, default_value_t = 0.99)]
-    max_pass_rate: f64,
-    /// Output path (default: `<world>/evals/analytical/calibrated.json`).
-    #[arg(long)]
-    out: Option<PathBuf>,
-}
-
-pub(super) fn cmd_calibrate(args: &CalibrateArgs) -> Result<()> {
-    let (world, mounts) = open_world_with_snapshots(&args.world)?;
-    let analytical_dir = args.world.join("evals").join("analytical");
-    let proposals_path = args.proposals.clone().unwrap_or_else(|| {
-        let audited = analytical_dir.join("audited.json");
-        if audited.is_file() { audited } else { analytical_dir.join("proposals.json") }
-    });
-    let raw_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&proposals_path)?)?;
-    let tasks = if let Some(passed) = raw_json.get("passed_tasks") {
-        serde_json::from_value(passed.clone())?
+        loaded
     } else {
-        let proposals: AnalyticalProposalOutcome = serde_json::from_value(raw_json)?;
-        proposals.tasks
+        let chat = openrouter_evalgen_chat(args.llm_model.clone())?;
+        let cfg = AuditConfig {
+            verifier_trials: args.trials,
+            solver: AnalyticalSolverConfig {
+                max_turns: args.max_turns,
+                reasoning_effort: effort,
+                ..AnalyticalSolverConfig::default()
+            },
+        };
+        let outcome = audit_analytical_batch(world, mounts, sql, &proposals.tasks, &chat, &cfg)?;
+        write_atomic_json(&audited_path, &outcome)?;
+        println!(
+            "Audited {} analytical task(s) -> {} passed Solvability Audit ({})",
+            outcome.reports.len(),
+            outcome.passed_tasks.len(),
+            audited_path.display()
+        );
+        for rep in &outcome.reports {
+            println!(
+                "  {:<8} {:>2}/{:<2} [{}]",
+                rep.task_id,
+                rep.verifier_passes,
+                rep.verifier_trials,
+                if rep.passed { "PASS" } else { "REJECT" }
+            );
+        }
+        outcome
     };
+
+    if args.until < EvalStage::Calibrate || audited.passed_tasks.is_empty() {
+        return Ok(());
+    }
+
+    // Stage 3: Multi-model frontier panel calibration.
+    let calibrated_path = analytical_dir.join("calibrated.json");
+    if calibrated_path.is_file() && !args.overwrite {
+        println!("Reusing existing calibrated analytical tasks -> {}", calibrated_path.display());
+        return Ok(());
+    }
 
     let chats = openrouter_panel_chats(args.panel_models.as_deref())?;
     let panel_refs: Vec<&dyn ToolChatModel> = chats.iter().map(|c| c as &dyn ToolChatModel).collect();
-    let sql = DuckDbExecutor::default();
     let solver_cfg = AnalyticalSolverConfig {
         max_turns: args.max_turns,
-        reasoning_effort: Some(args.reasoning),
+        reasoning_effort: effort,
         ..AnalyticalSolverConfig::default()
     };
     let band = DifficultyBand { min_pass_rate: args.min_pass_rate, max_pass_rate: args.max_pass_rate };
-
     let cal_cfg = PanelCalibrationConfig { rollouts_per_model: args.rollouts, solver: solver_cfg, band };
 
-    let outcome = calibrate_analytical_panel(&world, &mounts, &sql, &tasks, &panel_refs, &cal_cfg)?;
-
-    let out_path = args.out.clone().unwrap_or_else(|| analytical_dir.join("calibrated.json"));
-    write_atomic_json(&out_path, &outcome)?;
+    let outcome =
+        calibrate_analytical_panel(world, mounts, sql, &audited.passed_tasks, &panel_refs, &cal_cfg)?;
+    write_atomic_json(&calibrated_path, &outcome)?;
 
     println!(
         "Calibrated {} task(s) across {} model(s) x {} rollout(s) -> {} in [{:.0}%, {:.0}%] band ({})",
@@ -278,7 +280,7 @@ pub(super) fn cmd_calibrate(args: &CalibrateArgs) -> Result<()> {
         outcome.calibrated_tasks.len(),
         band.min_pass_rate * 100.0,
         band.max_pass_rate * 100.0,
-        out_path.display()
+        calibrated_path.display()
     );
     for rep in &outcome.reports {
         let err_suffix = if rep.total_llm_errors > 0 {

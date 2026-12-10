@@ -1633,13 +1633,6 @@
         <label for="genTablesInput">Number of tables (optional)</label>
         <input id="genTablesInput" type="number" min="2" max="15" placeholder="auto" />
       </div>
-      <div class="form-row" id="genNarrativeRow">
-        <label for="genNarrativeSelect">Narrative mode</label>
-        <select id="genNarrativeSelect">
-          <option value="off">Off (stationary)</option>
-          <option value="planned">Planned (LLM timeline)</option>
-        </select>
-      </div>
       <div class="form-row" id="genModelRow">
         <label for="genModelInput">LLM model (optional, OpenRouter slug)</label>
         <input id="genModelInput" type="text" placeholder="auto (uses OPENROUTER_API_KEY if set)" />
@@ -3068,6 +3061,77 @@
         target: formatSelector(iv.selector),
       };
     }
+    if (iv.type === 'reversal_burst') {
+      return {
+        badge: 'reversal_burst',
+        badgeCls: 'amber',
+        table: t,
+        formula: `${Math.round((iv.rate || 0) * 100)}% reversals on ${iv.amount_col}`,
+        target: `${iv.duration_days}d window`,
+      };
+    }
+    if (iv.type === 'perturb_entities') {
+      const offs = iv.node_offsets ? Object.entries(iv.node_offsets).map(([k, v]) => `${k}${formatSigned(v)}`).join(', ') : '';
+      return {
+        badge: 'perturb_entities',
+        badgeCls: 'violet',
+        table: t,
+        formula: offs || 'latent shock',
+        target: formatSelector(iv.selector),
+      };
+    }
+    if (iv.type === 'shift_linking') {
+      return {
+        badge: 'shift_linking',
+        badgeCls: 'accent',
+        table: iv.child_table || t,
+        formula: `${iv.fk_column} (Δtop ${formatSigned(iv.delta_stay_top || 0)}, Δsub ${formatSigned(iv.delta_stay_sub || 0)})`,
+        target: 'join topology',
+      };
+    }
+    if (iv.type === 'join_incident') {
+      const op = iv.op || {};
+      let formula = op.op || 'join incident';
+      if (op.op === 'orphan_fk') formula = `${Math.round((op.rate || 0) * 100)}% orphan ${iv.fk_column}`;
+      else if (op.op === 'hard_delete_parent') formula = `hard-delete ${Math.round((op.fraction || 0) * 100)}% parents via ${iv.fk_column}`;
+      else if (op.op === 'inactive_parent_activity') formula = `${Math.round((op.rate || 0) * 100)}% activity on inactive parents`;
+      return {
+        badge: `join:${op.op || 'op'}`,
+        badgeCls: 'red',
+        table: iv.child_table || t,
+        formula,
+        target: iv.duration_days != null ? `${iv.duration_days}d window` : 'one-shot',
+      };
+    }
+    if (iv.type === 'churn_dim') {
+      const fracPct = Math.round((Number(iv.fraction) || 1) * 100);
+      return {
+        badge: 'churn_dim',
+        badgeCls: 'red',
+        table: t,
+        formula: `${iv.updates_per_entity || 2}× SCD-2 updates over ${iv.duration_days}d${fracPct < 100 ? ` (${fracPct}%)` : ''}`,
+        target: formatSelector(iv.selector),
+      };
+    }
+    if (iv.type === 'backfill_timestamp') {
+      const fracPct = Math.round((Number(iv.fraction) || 1) * 100);
+      return {
+        badge: 'backfill_timestamp',
+        badgeCls: 'red',
+        table: t,
+        formula: `backfill ${iv.column} (last ${iv.lookback_days}d)${fracPct < 100 ? ` (${fracPct}%)` : ''}`,
+        target: 'historical rows',
+      };
+    }
+    if (iv.type === 'leak_test_accounts') {
+      return {
+        badge: 'leak_test_accounts',
+        badgeCls: 'red',
+        table: t,
+        formula: `${iv.prefix}_* on ${iv.column} × ${iv.count} rows`,
+        target: `cohort:${iv.cohort_id}`,
+      };
+    }
     if (iv.type === 'ingest_incident') {
       const op = iv.op || {};
       let formula = op.op || 'ingest incident';
@@ -3078,7 +3142,6 @@
       else if (op.op === 'tz_offset') formula = `${op.column} ${op.offset_hours >= 0 ? '+' : ''}${op.offset_hours}h`;
       else if (op.op === 'rename_category') formula = `${op.column}: ${op.old_label} → ${op.new_label}`;
       else if (op.op === 'duplicate_row') formula = `${Math.round((op.rate || 0) * 100)}% duplicate rows`;
-      else if (op.op === 'reversal_row') formula = `${Math.round((op.rate || 0) * 100)}% reversals on ${op.amount_col}`;
       return {
         badge: `ingest:${op.op || 'op'}`,
         badgeCls: 'red',
@@ -4760,7 +4823,7 @@
     if (!fc || !fc.tasks.length) {
       $('forecastListMeta').textContent = '0';
       list.innerHTML = '';
-      taskEmptyState(detail, 'No forecast tasks for this world yet.<br/>Generate some with <code>simhouse propose &lt;world&gt; --kind forecast</code>.');
+      taskEmptyState(detail, 'No forecast tasks for this world yet.<br/>Generate some with <code>simhouse evalgen &lt;world&gt; --kind forecast</code>.');
       return;
     }
     const t = state.tasks;
@@ -4924,7 +4987,7 @@
     if (!an || !an.tasks.length) {
       $('analyticalListMeta').textContent = '0';
       list.innerHTML = '';
-      taskEmptyState(detail, 'No analytical tasks for this world yet.<br/>Generate some with <code>simhouse propose &lt;world&gt; --kind analytical</code>.');
+      taskEmptyState(detail, 'No analytical tasks for this world yet.<br/>Generate some with <code>simhouse evalgen &lt;world&gt; --kind analytical</code>.');
       return;
     }
     const t = state.tasks;
@@ -5673,7 +5736,6 @@
     const days = Number($('genDaysInput').value) || 180;
     const tablesRaw = $('genTablesInput').value.trim();
     const tables = tablesRaw ? Number(tablesRaw) : null;
-    const narrative = $('genNarrativeSelect').value;
     const llmModelRaw = $('genModelInput').value.trim();
     const llm_model = llmModelRaw || null;
 
@@ -5681,7 +5743,7 @@
     $('genStatusText').textContent = 'Running simhouse generate…';
     try {
       clearError();
-      const res = await apiPost('/api/generate', { seed, days, tables, narrative, llm_model });
+      const res = await apiPost('/api/generate', { seed, days, tables, llm_model });
       closeGenModal();
       if (res.config?.root) $('pathInput').value = res.config.root;
       await refreshWorlds(res.world_id);

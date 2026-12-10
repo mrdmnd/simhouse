@@ -192,6 +192,36 @@ fn duckdb_executor_mounts_single_latest_snapshot_in_utc() {
     let msg = err.to_string();
     assert!(msg.contains("Only SELECT") || msg.contains("read-only"), "unexpected error: {msg}");
 
+    // External filesystem access and configuration changes are locked off.
+    let cfg = exec
+        .execute(
+            &mounts,
+            "SELECT current_setting('enable_external_access') AS ext, \
+                    current_setting('lock_configuration') AS locked",
+            5,
+        )
+        .expect("check lockdown settings");
+    assert_eq!(cfg.rows[0][0], json!(false));
+    assert_eq!(cfg.rows[0][1], json!(true));
+
+    let history_parquet = world.history_path(table).expect("history path");
+    let manifest_json = world.path.join("manifest.json");
+    let snap01_parquet = mounts[0].dir.join(format!("{table}.parquet"));
+    let world_glob = world.path.join("**/*");
+    for forbidden in [
+        format!("SELECT * FROM read_parquet('{}')", history_parquet.display()),
+        format!("SELECT * FROM read_parquet('{}')", snap01_parquet.display()),
+        format!("SELECT * FROM read_json_auto('{}')", manifest_json.display()),
+        format!("SELECT * FROM read_text('{}')", manifest_json.display()),
+        format!("SELECT * FROM glob('{}')", world_glob.display()),
+        "SET enable_external_access = true".to_owned(),
+    ] {
+        assert!(
+            exec.execute(&mounts, &forbidden, 5).is_err(),
+            "expected locked-down DuckDbExecutor to reject: {forbidden}"
+        );
+    }
+
     // Sandboxed Monty Python VM exposes `query(sql)`, `tables`, and `anchor` with zero host OS access.
     let py_out = simhouse::evalgen::run_monty_python(
         &mounts,

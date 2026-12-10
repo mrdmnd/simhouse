@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from simhouse.world import Snapshot, SnapshotDiff, TableDiff, World, generate
+from simhouse.world import Snapshot, SnapshotDiff, TableDiff, World
 
-__all__ = ["Snapshot", "SnapshotDiff", "TableDiff", "World", "generate"]
+__all__ = ["Snapshot", "SnapshotDiff", "TableDiff", "World"]

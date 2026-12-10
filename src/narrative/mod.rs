@@ -21,13 +21,13 @@ use serde::{Deserialize, Serialize};
 
 pub use compile::compile_timeline_from_public;
 pub use ir::{
-    BeatKind, Envelope, IngestOp, Intervention, LifecycleOp, NamePrefix, NarrativeArc, NarrativeBeat,
-    NarrativeStats, NarrativeTimeline, SchemaLifecyclePlan, Selector,
+    BeatKind, Envelope, IngestOp, Intervention, InterventionDomain, JoinOp, LifecycleOp, NarrativeArc,
+    NarrativeBeat, NarrativeStats, NarrativeTimeline, SchemaLifecyclePlan, Selector, WarehouseOp, WorldOp,
 };
 pub use planner::{LlmNarrativePlanner, NarrativePlanner, default_narrative_cache_dir};
 pub use render::render_timeline_public;
 
-pub const NARRATIVE_PROMPT_VERSION: u32 = 6;
+pub const NARRATIVE_PROMPT_VERSION: u32 = 7;
 
 /// How historical narrative shifts are generated for a random world.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]

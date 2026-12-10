@@ -67,6 +67,17 @@ fn public_schema_brief(spec: &RandomWorldSpec, names: &NameMap) -> Json {
                 .map(|n| n.name.as_str())
                 .collect();
             let parents: Vec<&str> = t.links.iter().map(|l| names.table_name(&l.parent)).collect();
+            let foreign_keys: Vec<Json> = t
+                .links
+                .iter()
+                .map(|l| {
+                    json!({
+                        "column": names.fk_column_name(&t.name, l),
+                        "parent": names.table_name(&l.parent),
+                        "nullable": l.null_prob > 0.0,
+                    })
+                })
+                .collect();
             let children: Vec<&str> = spec
                 .tables
                 .iter()
@@ -85,6 +96,7 @@ fn public_schema_brief(spec: &RandomWorldSpec, names: &NameMap) -> Json {
                 "table": names.table_name(&t.name),
                 "role": t.role.as_str(),
                 "parents": parents,
+                "foreign_keys": foreign_keys,
                 "children": children,
                 "is_leaf": children.is_empty(),
                 "evolution_hint": evolution_hint,
@@ -206,18 +218,30 @@ Return ONLY a valid JSON object matching this exact schema:
   ]
 }
 
-Supported intervention objects (10 core instructions; use exact public table/column names from the \
-schema; behavior nodes keep their '@' prefix like '@failure', '@hazard', '@drift', '@propensity'):
-1. {\"type\": \"shift_edge\", \"table\": \"...\", \"target_node\": \"...\", \"source_scope\": \"self\" | \"<parent_table>\", \"source_node\": \"...\", \"selector\": <Selector>, \"delta_weight\": -2.0..2.0, \"envelope\": <Envelope>}
-2. {\"type\": \"shift_node\", \"table\": \"...\", \"node\": \"...\", \"selector\": <Selector>, \"delta_z\": -2.5..2.5, \"envelope\": <Envelope>}
-3. {\"type\": \"scale_rate\", \"table\": \"...\", \"multiplier\": 0.2..5.0, \"envelope\": <Envelope>}
-4. {\"type\": \"spawn_cohort\", \"cohort_id\": \"...\", \"table\": \"<entity/lookup/bridge>\", \"count\": 2..30, \"pin_block\": [0, 0] | null, \"node_offsets\": {\"col\": 1.5}, \"category_overrides\": {}, \"name_prefix\": null | {\"column\": \"<display_name_or_code_col>\", \"prefix\": \"qa_test\"}, \"spread_days\": 0.0..14.0} — spawns tagged entities; set name_prefix for QA/load-test account leaks into production.
-5. {\"type\": \"cohort_activity\", \"table\": \"<activity/event_stream/bridge>\", \"source_cohort\": \"...\", \"target_cohort\": \"...\" | null, \"extra_rows_per_day\": 0.5..15.0, \"duration_days\": 5.0..60.0, \"node_offsets\": {\"col\": 1.5}}
-6. {\"type\": \"mass_lifecycle\", \"table\": \"...\", \"selector\": <Selector>, \"action\": <LifecycleOp>, \"fraction\": 0.1..1.0} — bulk mutation on existing rows/entities.
-7. {\"type\": \"ingest_incident\", \"table\": \"...\", \"duration_days\": 3.0..21.0 | null, \"op\": <IngestOp>} — ETL/operational data-quality mutation on newly arriving rows during [beat.day, beat.day + duration_days) (use duration_days=null ONLY for open-ended rename_category).
-8. {\"type\": \"launch_table\", \"table\": \"<leaf_table>\", \"seed_rows\": null | 0..50} — table stays completely absent from snapshots before this beat, then launches and begins accumulating rows at this beat.
-9. {\"type\": \"deprecate_table\", \"table\": \"<table_name>\", \"drop\": false | true, \"drop_after_days\": null | 7.0..45.0} — freezes new writes at this beat; prefer drop=false so the frozen table remains queryable in production.
-10. {\"type\": \"migrate_table\", \"from_table\": \"<existing_table>\", \"to_table\": \"<leaf_table>\", \"overlap_days\": 7.0..30.0, \"drop_old\": false, \"drop_after_days\": null, \"seed_rows\": null | 0..50} — compound migration launching dormant to_table, dual-writing during overlap_days, then freezing from_table (keep drop_old=false so both tables remain visible in production).
+Supported intervention objects — strictly demarcated into two domains (use exact public \
+table/column names from the schema; behavior nodes keep their '@' prefix like '@failure', \
+'@hazard', '@drift', '@propensity'):
+
+=== WORLD EVENTS (\"domain\": \"world\" — underlying phenomena in the outside world / DGP) ===
+1. {\"domain\": \"world\", \"type\": \"shift_edge\", \"table\": \"...\", \"target_node\": \"...\", \"source_scope\": \"self\" | \"<parent_table>\", \"source_node\": \"...\", \"selector\": <Selector>, \"delta_weight\": -2.0..2.0, \"envelope\": <Envelope>}
+2. {\"domain\": \"world\", \"type\": \"shift_node\", \"table\": \"...\", \"node\": \"...\", \"selector\": <Selector>, \"delta_z\": -2.5..2.5, \"envelope\": <Envelope>}
+3. {\"domain\": \"world\", \"type\": \"scale_rate\", \"table\": \"...\", \"multiplier\": 0.2..5.0, \"envelope\": <Envelope>}
+4. {\"domain\": \"world\", \"type\": \"spawn_cohort\", \"cohort_id\": \"...\", \"table\": \"<entity/lookup/bridge>\", \"count\": 2..30, \"pin_block\": [0, 0] | null, \"node_offsets\": {\"col\": 1.5}, \"category_overrides\": {}, \"spread_days\": 0.0..14.0} — spawns real-world tagged entities (e.g. fraud ring or enterprise wave).
+5. {\"domain\": \"world\", \"type\": \"cohort_activity\", \"table\": \"<activity/event_stream/bridge>\", \"source_cohort\": \"...\", \"target_cohort\": \"...\" | null, \"extra_rows_per_day\": 0.5..15.0, \"duration_days\": 5.0..60.0, \"node_offsets\": {\"col\": 1.5}}
+6. {\"domain\": \"world\", \"type\": \"mass_lifecycle\", \"table\": \"...\", \"selector\": <Selector>, \"action\": <LifecycleOp>, \"fraction\": 0.1..1.0} — bulk real-world lifecycle mutation on existing rows/entities.
+7. {\"domain\": \"world\", \"type\": \"reversal_burst\", \"table\": \"<leaf_table>\", \"duration_days\": 3.0..21.0, \"amount_col\": \"<amount_or_count_col>\", \"reversal_status\": \"<public_status>\" | null, \"rate\": 0.15..0.5} — refund/credit-memo burst inserting paired negative adjustment rows on a leaf table (is_leaf=true).
+8. {\"domain\": \"world\", \"type\": \"perturb_entities\", \"table\": \"<parent_or_entity_table>\", \"selector\": <Selector>, \"node_offsets\": {\"col_or_hidden\": 1.5}, \"fraction\": 0.1..1.0} — shifts stored SCM latents on *existing* live parent entities, rippling across all foreign keys into every downstream child table.
+9. {\"domain\": \"world\", \"type\": \"shift_linking\", \"child_table\": \"...\", \"fk_column\": \"<fk_col>\", \"delta_stay_top\": -0.5..0.5, \"delta_stay_sub\": -0.5..0.5, \"envelope\": <Envelope>} — shifts block-homophily linking on a child->parent join edge (e.g. recommendation or matching algorithm change).
+
+=== DATA WAREHOUSE MANAGEMENT EVENTS (\"domain\": \"warehouse\" — ETL, storage, hygiene & schema) ===
+10. {\"domain\": \"warehouse\", \"type\": \"ingest_incident\", \"table\": \"...\", \"duration_days\": 3.0..21.0 | null, \"op\": <IngestOp>} — ETL/operational data-quality mutation on newly arriving rows during [beat.day, beat.day + duration_days) (use duration_days=null ONLY for open-ended rename_category).
+11. {\"domain\": \"warehouse\", \"type\": \"join_incident\", \"child_table\": \"...\", \"fk_column\": \"<fk_col>\", \"duration_days\": 3.0..21.0 | null, \"op\": <JoinOp>} — cross-table / join-edge warehouse incident (orphan FKs, hard-deleted parents without cascade, or ghost activity on inactive parents).
+12. {\"domain\": \"warehouse\", \"type\": \"churn_dim\", \"table\": \"<scd2_table>\", \"selector\": <Selector>, \"updates_per_entity\": 2..5, \"duration_days\": 5.0..30.0, \"fraction\": 0.1..1.0} — bulk SCD-2 dimension re-segmentation/rebuild (creates multi-version fan-out on naive joins).
+13. {\"domain\": \"warehouse\", \"type\": \"backfill_timestamp\", \"table\": \"...\", \"column\": \"<updated_at_or_aux_timestamp_col>\", \"lookback_days\": 20.0..90.0, \"fraction\": 0.1..1.0} — bulk backfill overwriting updated_at (on SCD-1 tables) or an aux timestamp column on historical rows with the beat timestamp.
+14. {\"domain\": \"warehouse\", \"type\": \"leak_test_accounts\", \"cohort_id\": \"...\", \"table\": \"<entity/lookup/bridge>\", \"count\": 2..30, \"column\": \"<display_name_or_code_col>\", \"prefix\": \"qa_test\", \"pin_block\": [0, 0] | null, \"node_offsets\": {}, \"category_overrides\": {}, \"spread_days\": 0.0..14.0} — QA/load-test accounts leaking into production with a synthetic name prefix.
+15. {\"domain\": \"warehouse\", \"type\": \"launch_table\", \"table\": \"<leaf_table>\", \"seed_rows\": null | 0..50} — table stays completely absent from snapshots before this beat, then launches and begins accumulating rows at this beat.
+16. {\"domain\": \"warehouse\", \"type\": \"deprecate_table\", \"table\": \"<table_name>\", \"drop\": false | true, \"drop_after_days\": null | 7.0..45.0} — freezes new writes at this beat; prefer drop=false so the frozen table remains queryable in production.
+17. {\"domain\": \"warehouse\", \"type\": \"migrate_table\", \"from_table\": \"<existing_table>\", \"to_table\": \"<leaf_table>\", \"overlap_days\": 7.0..30.0, \"dual_write_dup_rate\": 0.0..0.8, \"drop_old\": false, \"drop_after_days\": null, \"seed_rows\": null | 0..50} — compound migration launching dormant to_table, dual-writing (optionally mirroring overlapping rows into from_table) during overlap_days, then freezing from_table (keep drop_old=false so both tables remain visible in production).
 
 Selector objects:
 - {\"type\": \"global\"}
@@ -231,15 +255,13 @@ Envelope objects:
 - {\"type\": \"window\", \"duration_days\": 20.0}
 - {\"type\": \"ramp\", \"ramp_days\": 10.0, \"duration_days\": null | 60.0}
 
-LifecycleOp objects (for mass_lifecycle.action):
+LifecycleOp objects (for world.mass_lifecycle.action):
 - {\"op\": \"deactivate\"}
 - {\"op\": \"announce_deactivate\", \"notice_days\": 14.0}
 - {\"op\": \"shift_level\", \"factor\": 0.5..2.0, \"announce_days\": null | 10.0}
 - {\"op\": \"restate_recent\", \"lookback_days\": 25.0, \"column\": \"<numeric_or_amount_col>\" | null, \"factor\": 0.0..1.5 | null, \"new_status\": \"<public_status>\" | null, \"spread_days\": 3.0}
-- {\"op\": \"churn_dim\", \"updates_per_entity\": 2..5, \"duration_days\": 5.0..30.0} — bulk SCD-2 re-segmentation on an SCD-2 table (creates multi-version fan-out on naive joins).
-- {\"op\": \"backfill_timestamp\", \"column\": \"<updated_at_or_aux_timestamp_col>\", \"lookback_days\": 20.0..90.0} — bulk backfill overwriting updated_at (on SCD-1 tables) or an aux timestamp column on historical rows with the beat timestamp.
 
-IngestOp objects (for ingest_incident.op):
+IngestOp objects (for warehouse.ingest_incident.op):
 - {\"op\": \"extra_lag\", \"mean_days\": 1.0..10.0} — delayed recorded_at ingestion lag.
 - {\"op\": \"null_spike\", \"column\": \"<nullable_data_or_fk_col>\", \"prob\": 0.3..0.9} — nulls out a nullable data column OR a nullable foreign key column (upstream sync outage).
 - {\"op\": \"scale_value\", \"column\": \"<numeric_col>\", \"multiplier\": -1.0 | 0.01 | 0.1 | 10.0 | 24.0 | 60.0 | 100.0 | 1000.0} — ALWAYS use a canonical unit-conversion factor (100.0 dollars->cents, 60.0 hours->min, etc.) OR -1.0 for a billing/ETL sign-flip bug (requires a non-negative amount/count column).
@@ -247,17 +269,21 @@ IngestOp objects (for ingest_incident.op):
 - {\"op\": \"tz_offset\", \"column\": \"<aux_timestamp_col>\", \"offset_hours\": -24 | -12 | -8 | 8 | 12 | 24} — shifts an auxiliary timestamp column (NOT created_at/updated_at).
 - {\"op\": \"rename_category\", \"column\": \"<categorical_col>\", \"old_label\": \"<existing_value>\", \"new_label\": \"<casing_or_format_variant>\"} — mid-year label rebrand/casing drift without backfill (use duration_days=null).
 - {\"op\": \"duplicate_row\", \"rate\": 0.3..0.8} — retry storm inserting exact duplicate payload rows (fresh PK) on a leaf table (is_leaf=true).
-- {\"op\": \"reversal_row\", \"amount_col\": \"<amount_or_count_col>\", \"reversal_status\": \"<public_status>\" | null, \"rate\": 0.15..0.5} — refund/credit-memo burst inserting paired negative adjustment rows on a leaf table (is_leaf=true).
+
+JoinOp objects (for warehouse.join_incident.op):
+- {\"op\": \"orphan_fk\", \"rate\": 0.15..0.5} — writes non-null unmatched FK (-1) on arriving child rows during duration_days (silently drops on INNER JOIN).
+- {\"op\": \"hard_delete_parent\", \"selector\": <Selector>, \"fraction\": 0.1..0.35} — hard-deletes matching parent rows without cascade (use duration_days=null), leaving existing child rows orphaned.
+- {\"op\": \"inactive_parent_activity\", \"rate\": 0.15..0.5} — attaches newly arriving child rows to inactive parents during duration_days (ghost billing / status desync).
 
 Rules:
 - Every beat's day must be strictly inside [10.0, horizon_days - 5.0].
-- Any cohort referenced by cohort_activity or selector must be created by an earlier (or same-beat) spawn_cohort.
+- Any cohort referenced by cohort_activity or selector must be created by an earlier (or same-beat) spawn_cohort or leak_test_accounts.
 - For shift_edge with source_scope='self', source_node must precede target_node (use a feature/level as source and a behavior like '@failure'/'@hazard'/'@drift' as target, or use a parent table as source_scope).
 - For ingest_incident with op='null_spike', column MUST be nullable (either a feature with nullable=true or a nullable FK).
 - For launch_table, migrate_table.to_table, or deprecate_table/migrate_table with drop=true: prefer tables with is_leaf=true (never launch a parent table later than its active children, and never drop a parent while children still reference it).
 - Do not target a table with other interventions before its launch_table/migrate_table day or at/after its drop day.
 - MANDATORY: Every entry in `schema_evolution_candidates` MUST be executed in your timeline — weave each `migrate_table` (from_table -> to_table, typically with 10-25d overlap_days and drop_old=false) and each `launch_table` into a domain-authentic multi-act story arc.
-- Author 3-5 rich, diverse multi-act arcs (10-16 beats total) spanning multiple distinct families: schema migrations, canonical unit-scale & sign-flip ingest incidents, duplicate/reversal bursts, sentinel nulls, timezone offsets (when aux timestamps exist), category renames, QA test-account cohorts (spawn_cohort with name_prefix), nullable data/FK null spikes, SCD-2 churn/backfill timestamps, cohort bursts, lifecycle waves, and regime shifts (`shift_node` / `shift_edge` / `scale_rate`).";
+- Author 3-5 rich, diverse multi-act arcs (10-16 beats total) spanning BOTH domains: outside-world dynamics (regime shifts `shift_node`/`shift_edge`/`scale_rate`, cohorts & bursts, lifecycle waves, `reversal_burst`) AND warehouse management events (schema migrations, canonical unit-scale & sign-flip ingest incidents, duplicate storms, sentinel nulls, timezone offsets when aux timestamps exist, category renames, `leak_test_accounts`, nullable data/FK null spikes, `churn_dim`, `backfill_timestamp`).";
 
 /// Cached LLM Narrative Planner with validation retries and on-disk SHA-256 caching.
 pub struct LlmNarrativePlanner<C: ChatModel> {

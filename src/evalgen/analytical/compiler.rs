@@ -11,7 +11,9 @@ use super::grade::compare_dataframes;
 use super::{AnalyticalTaskProposal, ColumnRoleSpec, OutputContract, TaskStyle};
 use crate::error::{Error, Result};
 use crate::evalgen::harness::{SnapshotMount, SqlExecutor};
-use crate::narrative::{IngestOp, Intervention, LifecycleOp, NarrativeBeat, NarrativeTimeline};
+use crate::narrative::{
+    IngestOp, Intervention, JoinOp, LifecycleOp, NarrativeBeat, NarrativeTimeline, WarehouseOp, WorldOp,
+};
 use crate::store::schema::{Column, ColumnType, Table};
 use crate::store::world::World;
 use crate::time::Ts;
@@ -396,11 +398,11 @@ pub fn compile_ir_analytical_tasks(
         }
         for iv in &beat.interventions {
             match iv {
-                Intervention::IngestIncident {
+                Intervention::Warehouse(WarehouseOp::IngestIncident {
                     table,
                     duration_days: Some(duration_days),
                     op: IngestOp::ScaleValue { column: col, multiplier },
-                } if (*multiplier - 1.0).abs() > 1e-6 && is_canonical_unit_factor(*multiplier) => {
+                }) if (*multiplier - 1.0).abs() > 1e-6 && is_canonical_unit_factor(*multiplier) => {
                     let (start_iso, end_iso) = ctx.beat_window(beat, *duration_days);
                     scale_by_table.entry(table.clone()).or_default().push(ScaleIncidentInfo {
                         beat_id: beat.id.clone(),
@@ -410,7 +412,7 @@ pub fn compile_ir_analytical_tasks(
                         multiplier: *multiplier,
                     });
                 }
-                Intervention::MigrateTable { from_table, to_table, .. } => {
+                Intervention::Warehouse(WarehouseOp::MigrateTable { from_table, to_table, .. }) => {
                     let info = MigrationInfo {
                         beat_id: beat.id.clone(),
                         from_table: from_table.clone(),
@@ -482,10 +484,10 @@ fn compile_intervention(
     skipped: &mut Vec<String>,
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     match iv {
-        Intervention::MigrateTable { from_table, to_table, .. } => {
+        Intervention::Warehouse(WarehouseOp::MigrateTable { from_table, to_table, .. }) => {
             compile_migrate_family(ctx, beat, from_table, to_table, skipped)
         }
-        Intervention::IngestIncident { table, duration_days, op } => match op {
+        Intervention::Warehouse(WarehouseOp::IngestIncident { table, duration_days, op }) => match op {
             IngestOp::ScaleValue { column, multiplier } if (*multiplier + 1.0).abs() < 1e-6 => {
                 compile_sign_flip_family(ctx, beat, table, column, duration_days.unwrap_or(14.0), skipped)
             }
@@ -530,12 +532,29 @@ fn compile_intervention(
             IngestOp::RenameCategory { column, old_label, new_label } => {
                 compile_category_rename_family(ctx, beat, table, column, old_label, new_label, skipped)
             }
-            IngestOp::ReversalRow { amount_col, .. } => {
-                compile_reversal_burst_family(ctx, beat, table, amount_col, skipped)
-            }
             IngestOp::ExtraLag { .. } | IngestOp::ScaleValue { .. } => Vec::new(),
         },
-        Intervention::MassLifecycle { table, action, .. } => match action {
+        Intervention::Warehouse(WarehouseOp::ChurnDim { table, .. }) => {
+            compile_scd2_fanout_for_table(ctx, table, Some(&beat.id), "scd_churn_burst")
+        }
+        Intervention::Warehouse(WarehouseOp::BackfillTimestamp { table, column, .. }) => {
+            compile_backfill_timestamp_family(ctx, beat, table, column, skipped)
+        }
+        Intervention::Warehouse(WarehouseOp::LeakTestAccounts { table, column, prefix, .. }) => {
+            compile_test_account_leak_family(ctx, beat, table, column, prefix, skipped)
+        }
+        Intervention::Warehouse(WarehouseOp::JoinIncident { child_table, fk_column, op, .. }) => match op {
+            JoinOp::OrphanFk { .. } | JoinOp::HardDeleteParent { .. } => {
+                compile_fk_outage_family(ctx, beat, child_table, fk_column, skipped)
+            }
+            JoinOp::InactiveParentActivity { .. } => Vec::new(),
+        },
+        Intervention::Warehouse(WarehouseOp::LaunchTable { table, seed_rows })
+            if seed_rows.unwrap_or(0) > 0 =>
+        {
+            compile_launch_organic_family(ctx, beat, table, skipped)
+        }
+        Intervention::World(WorldOp::MassLifecycle { table, action, .. }) => match action {
             LifecycleOp::Deactivate | LifecycleOp::AnnounceDeactivate { .. } => {
                 compile_deactivation_family(ctx, beat, table, skipped)
             }
@@ -547,19 +566,10 @@ fn compile_intervention(
                 scale_by_table.get(table).map_or(&[], Vec::as_slice),
                 skipped,
             ),
-            LifecycleOp::ChurnDim { .. } => {
-                compile_scd2_fanout_for_table(ctx, table, Some(&beat.id), "scd_churn_burst")
-            }
-            LifecycleOp::BackfillTimestamp { column, .. } => {
-                compile_backfill_timestamp_family(ctx, beat, table, column, skipped)
-            }
             LifecycleOp::ShiftLevel { .. } => Vec::new(),
         },
-        Intervention::SpawnCohort { table, name_prefix: Some(np), .. } => {
-            compile_test_account_leak_family(ctx, beat, table, &np.column, &np.prefix, skipped)
-        }
-        Intervention::LaunchTable { table, seed_rows } if seed_rows.unwrap_or(0) > 0 => {
-            compile_launch_organic_family(ctx, beat, table, skipped)
+        Intervention::World(WorldOp::ReversalBurst { table, amount_col, .. }) => {
+            compile_reversal_burst_family(ctx, beat, table, amount_col, skipped)
         }
         _ => Vec::new(),
     }
