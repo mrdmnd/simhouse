@@ -1,0 +1,48 @@
+[package]
+name = "simhouse"
+version = "0.1.0"
+edition = "2024"
+description = "Synthetic relational-database simulator with leak-free point-in-time snapshots."
+authors = ["Matt Redmond <mredmond@hex.tech>"]
+publish = false
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+clap = { version = "4.6.10", features = ["derive"] }
+duckdb = { version = "1.20001.0", features = ["bundled", "bundled-icu", "json", "parquet"] }
+monty = "1.7.0"
+monty-types = "1.7.0"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
+rand = "0.10.4"
+rand_chacha = "0.10.0"
+rand_distr = "0.6.0"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+ureq = { version = "3.5.2", features = ["json"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+float_cmp = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+arrow-schema = "60.2.0"

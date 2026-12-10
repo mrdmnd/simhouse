@@ -1,0 +1,14 @@
+# Rust
+/target/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local caches & generated worlds
+.cache/
+.DS_Store

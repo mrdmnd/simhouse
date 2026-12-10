@@ -1,0 +1,36 @@
+[project]
+name = "simhouse-browser"
+version = "0.1.0"
+description = "DuckDB time-travel web browser for simhouse worlds and eval tasks."
+authors = [
+    { name = "Matt Redmond", email = "mredmond@hex.tech" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=2.0.0",
+]
+
+[project.scripts]
+simhouse-browser = "simhouse_browser:main"
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "ruff>=0.17.5",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ANN", "C4", "PIE", "RET"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src", "tests"]
