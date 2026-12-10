@@ -185,6 +185,8 @@ answers the question and matches the requested output grain and columns.
 Important:
 - Explore the actual tables, distributions, timestamps, and cross-snapshot changes before \
 submitting—do not assume the first table or naive aggregation is complete or clean.
+- Time window convention: unless the question specifies a narrower range, cover all available \
+history up to the snapshot as-of date in UTC.
 - Once `submit_sql(query)` executes cleanly, your submission is final and graded immediately.";
 
 fn submit_sql_tool_def() -> ToolDef {

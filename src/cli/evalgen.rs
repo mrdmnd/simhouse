@@ -10,14 +10,14 @@ use serde_json::{Value as Json, json};
 
 use simhouse::evalgen::{
     AnalyticalProposalOutcome, AnalyticalSolverConfig, AnalyticalTaskProposal, AuditBatchOutcome,
-    AuditConfig, DifficultyBand, DuckDbExecutor, ForecastProposer, ForecastProposerConfig, IrTaskGenConfig,
-    PanelCalibrationConfig, SnapshotMount, SqlExecutor, TraceEvent, audit_analytical_batch,
+    AuditConfig, DifficultyBand, DuckDbExecutor, ForecastProposer, ForecastProposerConfig, HumanizeConfig,
+    IrTaskGenConfig, PanelCalibrationConfig, SnapshotMount, SqlExecutor, TraceEvent, audit_analytical_batch,
     calibrate_analytical_panel, compile_ir_analytical_tasks, default_evalgen_cache_dir, discover_snapshots,
-    materialize_snapshot_sequence, openrouter_evalgen_chat, openrouter_panel_chats, run_sql_solver_traced,
-    schema_brief_json,
+    humanize_analytical_batch, materialize_snapshot_sequence, openrouter_evalgen_chat,
+    openrouter_panel_chats, run_sql_solver_traced, schema_brief_json,
 };
 use simhouse::io::write_atomic_json;
-use simhouse::llm::{ReasoningEffort, ToolChatModel};
+use simhouse::llm::{ReasoningEffort, ToolChatModel, has_api_key};
 use simhouse::store::world::World;
 use simhouse::time::Ts;
 use simhouse::{Error, Result};
@@ -104,6 +104,9 @@ pub(super) struct EvalgenArgs {
     /// Output directory (default: `<world>/evals`).
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Skip LLM question humanization and keep raw canonical compiler wording (analytical track).
+    #[arg(long)]
+    no_humanize: bool,
     /// Overwrite existing snapshots and re-run stages even if their output files already exist.
     #[arg(long)]
     overwrite: bool,
@@ -189,11 +192,22 @@ fn run_analytical_pipeline(
             sql,
             &IrTaskGenConfig { max_tasks: args.count, ..IrTaskGenConfig::default() },
         )?;
-        let outcome =
-            AnalyticalProposalOutcome { model: "deterministic|narrative_ir".to_owned(), tasks: ir.tasks };
+        let (tasks, model_label) = if !args.no_humanize && !ir.tasks.is_empty() && has_api_key() {
+            let chat = openrouter_evalgen_chat(args.llm_model.clone())?;
+            let hcfg = HumanizeConfig {
+                cache_dir: Some(default_evalgen_cache_dir()),
+                ..HumanizeConfig::default()
+            };
+            let humanized = humanize_analytical_batch(&world.manifest.domain, &ir.tasks, &chat, &hcfg)?;
+            let label = format!("deterministic|narrative_ir+humanize({})", chat.identity());
+            (humanized, label)
+        } else {
+            (ir.tasks, "deterministic|narrative_ir".to_owned())
+        };
+        let outcome = AnalyticalProposalOutcome { model: model_label.clone(), tasks };
         write_atomic_json(&proposals_path, &outcome)?;
         println!(
-            "Compiled {} IR analytical task(s) (0 LLM calls) -> {}",
+            "Compiled {} IR analytical task(s) ({model_label}) -> {}",
             outcome.tasks.len(),
             proposals_path.display()
         );

@@ -133,7 +133,10 @@ impl OpenRouterChat {
                 obj.remove("provider");
             }
             if let Some(eff) = effort {
-                body["reasoning"] = json!({"effort": eff.as_str()});
+                body["reasoning"] = match eff {
+                    ReasoningEffort::None => json!({"effort": eff.as_str()}),
+                    _ => json!({"effort": eff.as_str(), "exclude": false}),
+                };
             } else if require_params_without_effort {
                 body["provider"] = json!({"require_parameters": true});
             }
@@ -229,6 +232,11 @@ impl OpenRouterChat {
             return Err(Error::Llm("reply had no choices[0].message".to_owned()));
         };
         let content = msg.get("content").and_then(Json::as_str).map(str::to_owned);
+        let reasoning = extract_reasoning(msg);
+        let reasoning_tokens = payload
+            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+            .and_then(Json::as_u64)
+            .filter(|&n| n > 0);
         let mut tool_calls = Vec::new();
         if let Some(arr) = msg.get("tool_calls").and_then(Json::as_array) {
             for (idx, tc) in arr.iter().enumerate() {
@@ -248,7 +256,7 @@ impl OpenRouterChat {
                 tool_calls.push(ToolCall { id, name: name.to_owned(), arguments });
             }
         }
-        Ok(ToolChatResponse { content, tool_calls })
+        Ok(ToolChatResponse { content, reasoning, reasoning_tokens, tool_calls })
     }
 }
 
@@ -357,7 +365,38 @@ impl ChatMessage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolChatResponse {
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub tool_calls: Vec<ToolCall>,
+}
+
+/// Extract plain-text chain-of-thought reasoning from an `OpenRouter` / `OpenAI`-compatible
+/// `choices[0].message` object.
+///
+/// Checks `reasoning`, then `reasoning_content`, then joins any `text` / `summary` entries in
+/// `reasoning_details`.
+fn extract_reasoning(msg: &Json) -> Option<String> {
+    for key in ["reasoning", "reasoning_content"] {
+        if let Some(text) = msg.get(key).and_then(Json::as_str).map(str::trim)
+            && !text.is_empty()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    let details = msg.get("reasoning_details").and_then(Json::as_array)?;
+    let parts: Vec<&str> = details
+        .iter()
+        .filter_map(|item| {
+            item.get("text")
+                .or_else(|| item.get("summary"))
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
 }
 
 /// Multi-turn tool-calling chat model (e.g. for agentic SQL exploration and task authoring).
@@ -501,4 +540,37 @@ pub fn retry_validated<T>(
         }
     }
     Err(on_fail(&feedback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_reasoning_prefers_reasoning_then_reasoning_content_then_details() {
+        assert_eq!(
+            extract_reasoning(&json!({"reasoning": "  step 1  ", "reasoning_content": "other"})).as_deref(),
+            Some("step 1")
+        );
+        assert_eq!(
+            extract_reasoning(&json!({"reasoning": "  ", "reasoning_content": "deepseek cot"})).as_deref(),
+            Some("deepseek cot")
+        );
+        assert_eq!(
+            extract_reasoning(&json!({
+                "reasoning_details": [
+                    {"type": "reasoning.encrypted", "data": "abc"},
+                    {"type": "reasoning.summary", "summary": "First check tables."},
+                    {"type": "reasoning.text", "text": "Then aggregate by month."}
+                ]
+            }))
+            .as_deref(),
+            Some("First check tables.\n\nThen aggregate by month.")
+        );
+        assert_eq!(extract_reasoning(&json!({"content": "hi"})), None);
+        assert_eq!(
+            extract_reasoning(&json!({"reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]})),
+            None
+        );
+    }
 }

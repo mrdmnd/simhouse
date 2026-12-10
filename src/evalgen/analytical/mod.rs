@@ -10,6 +10,7 @@
 pub mod audit;
 pub mod compiler;
 pub mod grade;
+pub mod humanize;
 pub mod solve;
 
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,7 @@ fn default_atol() -> f64 {
 }
 
 /// High-level style of an analytical task.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStyle {
     /// Multi-row business KPI rollup (monthly series or segment breakdown).
@@ -74,6 +75,9 @@ pub struct AnalyticalTaskProposal {
     pub snapshot_ids: Vec<String>,
     pub anchor: Ts,
     pub question: String,
+    /// Original deterministic specification from the IR compiler prior to LLM humanization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_question: Option<String>,
     pub output_contract: OutputContract,
     pub gold_sql: String,
     pub gold_row_count: usize,

@@ -78,6 +78,8 @@ pub(crate) fn run_warehouse_agent<T>(
         emit(TraceEvent::Assistant {
             turn,
             content: reply.content.clone(),
+            reasoning: reply.reasoning.clone(),
+            reasoning_tokens: reply.reasoning_tokens,
             tool_calls: reply.tool_calls.clone(),
             elapsed_ms: elapsed_ms(started),
         });

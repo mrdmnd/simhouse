@@ -1147,6 +1147,43 @@
   .tr-live { color: var(--text-muted); font-size: 11.5px; padding: 6px 2px; font-family: var(--mono); }
   .tr-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   @media (max-width: 1100px) { .tr-compare { grid-template-columns: 1fr; } }
+  .tr-cot-badge { cursor: help; user-select: none; border: 1px solid var(--violet-border, var(--border-strong)); }
+  .tr-cot-badge:hover, .tr-cot-badge.pinned { filter: brightness(1.06); text-decoration: underline; }
+  .cot-popover {
+    position: fixed;
+    z-index: 2000;
+    width: min(640px, calc(100vw - 24px));
+    max-height: min(60vh, 520px);
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    overflow: hidden;
+  }
+  .cot-popover[hidden] { display: none; }
+  .cot-popover-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .cot-popover-body {
+    margin: 0;
+    padding: 10px 12px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+  }
 </style>
 </head>
 <body>
@@ -1659,6 +1696,15 @@
       <button id="confirmGenBtn" class="primary">Generate</button>
     </div>
   </div>
+</div>
+
+<div id="cotPopover" class="cot-popover" role="tooltip" hidden>
+  <div class="cot-popover-head">
+    <span id="cotPopoverTitle">Chain of Thought</span>
+    <span style="flex:1;"></span>
+    <span id="cotPopoverMeta" class="tk-id"></span>
+  </div>
+  <pre id="cotPopoverBody" class="cot-popover-body"></pre>
 </div>
 
 <script>
@@ -5013,7 +5059,7 @@
     const tags = [];
     if (task.audit) {
       tags.push(
-        `<span class="tag ${task.audit.passed ? 'green' : 'red'}">gate C ${task.audit.verifier_passes}/${task.audit.verifier_trials}${task.audit.passed ? '' : ' rejected'}</span>`,
+        `<span class="tag ${task.audit.passed ? 'green' : 'red'}">audit ${task.audit.verifier_passes}/${task.audit.verifier_trials}${task.audit.passed ? '' : ' rejected'}</span>`,
       );
     } else {
       tags.push('<span class="tag">unaudited</span>');
@@ -5256,6 +5302,7 @@
   }
 
   async function selectRun(runId) {
+    hideCotPopover({ force: true });
     stopRunPolling();
     const worldId = state.tasks.worldId;
     state.runs.selectedId = runId;
@@ -5353,7 +5400,13 @@
       case 'assistant': {
         const calls = (ev.tool_calls || []).map(toolCallHtml).join('');
         const text = ev.content ? `<div class="tk-prose">${esc(ev.content)}</div>` : '';
-        return `<div class="tr-ev assistant"><div class="tr-head"><span>Assistant</span><span class="tag accent">turn ${ev.turn}</span><span class="grow"></span><span class="tk-id">${fmtDuration(ev.elapsed_ms)}</span></div>
+        const tokNote = ev.reasoning_tokens ? ` &middot; ${fmtInt(ev.reasoning_tokens)} tok` : '';
+        const cot = typeof ev.reasoning === 'string' && ev.reasoning.trim()
+          ? `<span class="tag violet tr-cot-badge" data-cot-idx="${idx}" tabindex="0">CoT &middot; ${fmtInt(ev.reasoning.length)} chars${tokNote}</span>`
+          : ev.reasoning_tokens
+            ? `<span class="tag" title="Provider spent ${fmtInt(ev.reasoning_tokens)} reasoning tokens but returned encrypted reasoning with no text summary">CoT encrypted &middot; ${fmtInt(ev.reasoning_tokens)} tok</span>`
+            : '<span class="tag" title="No chain-of-thought text returned by the provider for this turn">no CoT</span>';
+        return `<div class="tr-ev assistant"><div class="tr-head"><span>Assistant</span><span class="tag accent">turn ${ev.turn}</span>${cot}<span class="grow"></span><span class="tk-id">${fmtDuration(ev.elapsed_ms)}</span></div>
           <div class="tr-body">${text}${calls || (text ? '' : '<span class="tk-note">(empty reply)</span>')}</div></div>`;
       }
       case 'tool_result': {
@@ -5425,6 +5478,112 @@
     else host.scrollTop = prevTop;
   }
 
+  let cotPopoverHideTimer = null;
+  let cotPinnedIdx = null;
+  let cotPinnedEl = null;
+
+  function hideCotPopover({ force = false } = {}) {
+    if (cotPopoverHideTimer) {
+      clearTimeout(cotPopoverHideTimer);
+      cotPopoverHideTimer = null;
+    }
+    if (!force && cotPinnedIdx !== null) return;
+    cotPinnedIdx = null;
+    if (cotPinnedEl) {
+      cotPinnedEl.classList.remove('pinned');
+      cotPinnedEl = null;
+    }
+    const pop = $('cotPopover');
+    if (pop) pop.hidden = true;
+  }
+
+  function showCotPopover(anchorEl, idx) {
+    const ev = state.runs?.run?.events?.[idx];
+    if (!ev || typeof ev.reasoning !== 'string' || !ev.reasoning.trim()) return;
+    if (cotPopoverHideTimer) {
+      clearTimeout(cotPopoverHideTimer);
+      cotPopoverHideTimer = null;
+    }
+    const pop = $('cotPopover');
+    $('cotPopoverTitle').textContent = `Chain of Thought · turn ${ev.turn}`;
+    $('cotPopoverMeta').textContent = `${fmtInt(ev.reasoning.length)} chars${cotPinnedIdx === idx ? ' · pinned (click or Esc to close)' : ' · click to pin'}`;
+    $('cotPopoverBody').textContent = ev.reasoning;
+    pop.hidden = false;
+
+    const rect = anchorEl.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const pad = 12;
+    const left = Math.max(pad, Math.min(rect.left, window.innerWidth - popRect.width - pad));
+    const spaceBelow = window.innerHeight - rect.bottom - pad;
+    const spaceAbove = rect.top - pad;
+    const top = spaceBelow >= popRect.height || spaceBelow >= spaceAbove
+      ? Math.min(rect.bottom + 6, window.innerHeight - popRect.height - pad)
+      : Math.max(pad, rect.top - popRect.height - 6);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function scheduleHideCotPopover() {
+    if (cotPinnedIdx !== null) return;
+    if (cotPopoverHideTimer) clearTimeout(cotPopoverHideTimer);
+    cotPopoverHideTimer = setTimeout(() => hideCotPopover(), 160);
+  }
+
+  function bindCotPopover() {
+    const detail = $('runDetail');
+    const pop = $('cotPopover');
+    detail.addEventListener('mouseover', (e) => {
+      const badge = e.target.closest('.tr-cot-badge');
+      if (!badge || cotPinnedIdx !== null) return;
+      const idx = Number(badge.dataset.cotIdx);
+      if (Number.isInteger(idx)) showCotPopover(badge, idx);
+    });
+    detail.addEventListener('mouseout', (e) => {
+      const badge = e.target.closest('.tr-cot-badge');
+      if (!badge) return;
+      if (e.relatedTarget && (badge.contains(e.relatedTarget) || pop.contains(e.relatedTarget))) return;
+      scheduleHideCotPopover();
+    });
+    detail.addEventListener('focusin', (e) => {
+      const badge = e.target.closest('.tr-cot-badge');
+      if (!badge || cotPinnedIdx !== null) return;
+      const idx = Number(badge.dataset.cotIdx);
+      if (Number.isInteger(idx)) showCotPopover(badge, idx);
+    });
+    detail.addEventListener('focusout', (e) => {
+      const badge = e.target.closest('.tr-cot-badge');
+      if (!badge) return;
+      scheduleHideCotPopover();
+    });
+    detail.addEventListener('click', (e) => {
+      const badge = e.target.closest('.tr-cot-badge');
+      if (!badge) return;
+      const idx = Number(badge.dataset.cotIdx);
+      if (!Number.isInteger(idx)) return;
+      if (cotPinnedIdx === idx) {
+        hideCotPopover({ force: true });
+      } else {
+        if (cotPinnedEl) cotPinnedEl.classList.remove('pinned');
+        cotPinnedIdx = idx;
+        cotPinnedEl = badge;
+        badge.classList.add('pinned');
+        showCotPopover(badge, idx);
+      }
+    });
+    pop.addEventListener('mouseenter', () => {
+      if (cotPopoverHideTimer) {
+        clearTimeout(cotPopoverHideTimer);
+        cotPopoverHideTimer = null;
+      }
+    });
+    pop.addEventListener('mouseleave', () => scheduleHideCotPopover());
+    document.addEventListener('click', (e) => {
+      if (cotPinnedIdx === null) return;
+      if (e.target.closest('.tr-cot-badge') || pop.contains(e.target)) return;
+      hideCotPopover({ force: true });
+    });
+  }
+
   function bindTaskTabs() {
     for (const [listId, key, render] of [
       ['forecastList', 'selectedForecast', renderForecastTab],
@@ -5455,6 +5614,7 @@
     $('runDetail').addEventListener('click', (e) => {
       if (e.target.closest('#runCancelBtn')) cancelRun();
     });
+    bindCotPopover();
     $('runDetail').addEventListener(
       'toggle',
       (e) => {
@@ -5818,6 +5978,7 @@
   document.addEventListener('keydown', (e) => {
     const tag = document.activeElement?.tagName;
     if (e.key === 'Escape') {
+      hideCotPopover({ force: true });
       closeGenModal();
       closeDrawer();
       return;

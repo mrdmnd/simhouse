@@ -208,6 +208,7 @@ impl<'a> IrCtx<'a> {
                 snapshot_ids: self.snap_ids.clone(),
                 anchor: self.anchor,
                 question,
+                canonical_question: None,
                 output_contract: contract,
                 gold_sql,
                 gold_row_count: gold_df.total_rows,
@@ -321,12 +322,18 @@ impl<'a> IrCtx<'a> {
     ) -> std::result::Result<(String, AnalyticalTaskProposal), String> {
         let word = op.word();
         let naive_sql = naive.to_agg_sql(op);
-        let question = format!(
-            "What was the monthly {word} {col_phrase} for {concept} from {} through {} (UTC)? \
-             {extra_clause}Return one row per calendar month (first day of month) and the {word} \
-             rounded to 2 decimal places, ordered chronologically.",
-            self.start_day, self.anchor_day
-        );
+        let extra = extra_clause.trim();
+        let question = if extra.is_empty() {
+            format!(
+                "What was the monthly {word} {col_phrase} for {concept} from {} through {} (UTC)?",
+                self.start_day, self.anchor_day
+            )
+        } else {
+            format!(
+                "What was the monthly {word} {col_phrase} for {concept} from {} through {} (UTC)? {extra}",
+                self.start_day, self.anchor_day
+            )
+        };
         self.try_emit(
             dedup_key,
             question,
@@ -388,6 +395,12 @@ struct InactiveParentFkInfo {
     parent_pk: String,
 }
 
+#[derive(Clone, Debug)]
+struct ReversalInfo {
+    beat_id: String,
+    amount_col: String,
+}
+
 /// Per-table index of all fired warehouse management traps for multi-trap composition.
 #[derive(Clone, Debug, Default)]
 struct TableTraps {
@@ -397,6 +410,7 @@ struct TableTraps {
     dup_beat_id: Option<String>,
     test_leaks: Vec<TestLeakInfo>,
     inactive_parent_fks: Vec<InactiveParentFkInfo>,
+    reversals: Vec<ReversalInfo>,
     migration: Option<MigrationInfo>,
 }
 
@@ -408,6 +422,7 @@ impl TableTraps {
             + usize::from(self.dup_beat_id.is_some())
             + usize::from(!self.test_leaks.is_empty())
             + usize::from(!self.inactive_parent_fks.is_empty())
+            + usize::from(!self.reversals.is_empty())
             + usize::from(self.migration.is_some())
     }
 }
@@ -421,23 +436,28 @@ struct CleanedTableView {
     intervention_types: Vec<String>,
 }
 
-fn build_cleaned_table_view(
+fn push_provenance(beat_ids: &mut Vec<String>, iv_types: &mut Vec<String>, bid: &str, kind: &str) {
+    if !beat_ids.iter().any(|b| b == bid) {
+        beat_ids.push(bid.to_owned());
+    }
+    if !iv_types.iter().any(|k| k == kind) {
+        iv_types.push(kind.to_owned());
+    }
+}
+
+/// Build cleaning CTEs for a single physical table (dedup, unit scaling, sentinels, category
+/// renames, test-account leaks, inactive-parent ghosts, and negative reversal rows).
+fn build_single_table_ctes(
     ctx: &IrCtx<'_>,
     table: &str,
     traps_by_table: &BTreeMap<String, TableTraps>,
-) -> Option<CleanedTableView> {
+    tag: &str,
+    ctes: &mut Vec<String>,
+    beat_ids: &mut Vec<String>,
+    iv_types: &mut Vec<String>,
+) -> Option<(String, String)> {
     let (tbl, time_col) = ctx.live_timed_table(table)?;
     let traps = traps_by_table.get(table);
-    let mut beat_ids: Vec<String> = Vec::new();
-    let mut iv_types: Vec<String> = Vec::new();
-    let mut push_prov = |bid: &str, kind: &str| {
-        if !beat_ids.iter().any(|b| b == bid) {
-            beat_ids.push(bid.to_owned());
-        }
-        if !iv_types.iter().any(|k| k == kind) {
-            iv_types.push(kind.to_owned());
-        }
-    };
 
     let non_pk_cols: Vec<&str> = tbl
         .columns
@@ -445,19 +465,19 @@ fn build_cleaned_table_view(
         .filter(|c| c.name != tbl.pkey)
         .map(|c| c.name.as_str())
         .collect();
-    let mut ctes: Vec<String> = Vec::new();
     let mut cur_src = table.to_owned();
 
     if let Some(dup_bid) = traps.and_then(|tr| tr.dup_beat_id.as_deref())
         && !non_pk_cols.is_empty()
     {
-        push_prov(dup_bid, "duplicate_row");
+        push_provenance(beat_ids, iv_types, dup_bid, "duplicate_row");
         let part = non_pk_cols.join(", ");
+        let dedup_name = format!("__dedup{tag}");
         ctes.push(format!(
-            "__dedup AS (SELECT * FROM {cur_src} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part} ORDER BY {}) = 1)",
+            "{dedup_name} AS (SELECT * FROM {cur_src} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part} ORDER BY {}) = 1)",
             tbl.pkey
         ));
-        "__dedup".clone_into(&mut cur_src);
+        cur_src = dedup_name;
     }
 
     let mut col_exprs: Vec<String> = Vec::new();
@@ -468,7 +488,7 @@ fn build_cleaned_table_view(
             for sc in tr.scales.iter().filter(|s| s.col == col.name) {
                 needs_norm = true;
                 let kind = if (sc.multiplier + 1.0).abs() < 1e-6 { "sign_flip" } else { "scale_value" };
-                push_prov(&sc.beat_id, kind);
+                push_provenance(beat_ids, iv_types, &sc.beat_id, kind);
                 expr = format!(
                     "CASE WHEN src.{time_col} >= TIMESTAMP '{}' AND src.{time_col} < TIMESTAMP '{}' THEN ({expr})::DOUBLE / {} ELSE ({expr})::DOUBLE END",
                     sc.start_iso, sc.end_iso, sc.multiplier
@@ -476,12 +496,12 @@ fn build_cleaned_table_view(
             }
             for sn in tr.sentinels.iter().filter(|s| s.col == col.name) {
                 needs_norm = true;
-                push_prov(&sn.beat_id, "sentinel_null");
+                push_provenance(beat_ids, iv_types, &sn.beat_id, "sentinel_null");
                 expr = format!("NULLIF({expr}, {})", sn.sentinel_value);
             }
             for cr in tr.cat_renames.iter().filter(|c| c.col == col.name) {
                 needs_norm = true;
-                push_prov(&cr.beat_id, "rename_category");
+                push_provenance(beat_ids, iv_types, &cr.beat_id, "rename_category");
                 expr = format!(
                     "CASE WHEN {expr} = '{}' THEN '{}' ELSE {expr} END",
                     sql_escape(&cr.new_label),
@@ -495,8 +515,14 @@ fn build_cleaned_table_view(
     let mut joins: Vec<String> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
     if let Some(tr) = traps {
+        for rev in &tr.reversals {
+            if tbl.columns.iter().any(|c| c.name == rev.amount_col) {
+                push_provenance(beat_ids, iv_types, &rev.beat_id, "reversal_burst");
+                wheres.push(format!("(src.{} IS NULL OR src.{} > 0)", rev.amount_col, rev.amount_col));
+            }
+        }
         for tl in &tr.test_leaks {
-            push_prov(&tl.beat_id, "leak_test_accounts");
+            push_provenance(beat_ids, iv_types, &tl.beat_id, "leak_test_accounts");
             wheres.push(format!(
                 "(src.{} IS NULL OR src.{} NOT LIKE '{}\\_%' ESCAPE '\\')",
                 tl.col,
@@ -506,8 +532,8 @@ fn build_cleaned_table_view(
         }
         for (i, ip) in tr.inactive_parent_fks.iter().enumerate() {
             if ctx.has_table(&ip.parent_table) {
-                push_prov(&ip.beat_id, "inactive_parent_activity");
-                let alias = format!("__ip{i}");
+                push_provenance(beat_ids, iv_types, &ip.beat_id, "inactive_parent_activity");
+                let alias = format!("__ip{tag}_{i}");
                 joins.push(format!(
                     "LEFT JOIN {} {alias} ON {alias}.{} = src.{}",
                     ip.parent_table, ip.parent_pk, ip.fk_col
@@ -522,13 +548,13 @@ fn build_cleaned_table_view(
             && let Some(parent) = ctx.find_table(&fk.references)
             && ctx.has_table(&fk.references)
         {
-            let alias = format!("__ptl{i}");
+            let alias = format!("__ptl{tag}_{i}");
             joins.push(format!(
                 "LEFT JOIN {} {alias} ON {alias}.{} = src.{}",
                 parent.name, parent.pkey, fk.column
             ));
             for tl in &p_traps.test_leaks {
-                push_prov(&tl.beat_id, "leak_test_accounts");
+                push_provenance(beat_ids, iv_types, &tl.beat_id, "leak_test_accounts");
                 wheres.push(format!(
                     "({alias}.{} IS NULL OR {alias}.{} NOT LIKE '{}\\_%' ESCAPE '\\')",
                     tl.col,
@@ -546,18 +572,113 @@ fn build_cleaned_table_view(
         } else {
             format!(" WHERE {}", wheres.join(" AND "))
         };
+        let clean_name = format!("__cleaned{tag}");
         ctes.push(format!(
-            "__cleaned AS (SELECT {} FROM {cur_src} src{join_sql}{where_sql})",
+            "{clean_name} AS (SELECT {} FROM {cur_src} src{join_sql}{where_sql})",
             col_exprs.join(", ")
         ));
-        "__cleaned".clone_into(&mut cur_src);
+        cur_src = clean_name;
     }
 
+    Some((cur_src, time_col.to_owned()))
+}
+
+fn build_cleaned_table_view(
+    ctx: &IrCtx<'_>,
+    table: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+) -> Option<CleanedTableView> {
+    build_cleaned_table_view_tagged(ctx, table, traps_by_table, "")
+}
+
+/// Build a cleaned CTE view for `table`, suffixing every internal CTE name with `ns` so two
+/// views (e.g. numerator and denominator in a cross-table ratio) can share one `WITH` clause.
+fn build_cleaned_table_view_tagged(
+    ctx: &IrCtx<'_>,
+    table: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    ns: &str,
+) -> Option<CleanedTableView> {
+    let traps = traps_by_table.get(table);
+    let mut ctes: Vec<String> = Vec::new();
+    let mut beat_ids: Vec<String> = Vec::new();
+    let mut iv_types: Vec<String> = Vec::new();
+
+    // If `table` participates in a live migration (`from_table -> to_table`), stitch both cleaned
+    // branches using exact `DualWriteMirror` deduplication so downstream queries never drop half
+    // the timeline or double-count mirrored overlap rows.
+    if let Some(mig) = traps.and_then(|tr| tr.migration.as_ref())
+        && let Some((from_tbl, _)) = ctx.live_timed_table(&mig.from_table)
+        && let Some((to_tbl, _)) = ctx.live_timed_table(&mig.to_table)
+    {
+        let old_tag = format!("{ns}_old");
+        let new_tag = format!("{ns}_new");
+        let (old_src, old_time) = build_single_table_ctes(
+            ctx,
+            &mig.from_table,
+            traps_by_table,
+            &old_tag,
+            &mut ctes,
+            &mut beat_ids,
+            &mut iv_types,
+        )?;
+        let (new_src, new_time) = build_single_table_ctes(
+            ctx,
+            &mig.to_table,
+            traps_by_table,
+            &new_tag,
+            &mut ctes,
+            &mut beat_ids,
+            &mut iv_types,
+        )?;
+        push_provenance(&mut beat_ids, &mut iv_types, &mig.beat_id, "migrate_table");
+
+        let mut old_cols: Vec<String> = vec![format!("l.{old_time} AS {new_time}")];
+        let mut new_cols: Vec<String> = vec![format!("r.{new_time}")];
+        for tc in &to_tbl.columns {
+            if tc.name == new_time || tc.name == to_tbl.pkey {
+                continue;
+            }
+            if from_tbl.columns.iter().any(|fc| fc.name == tc.name && fc.dtype == tc.dtype) {
+                old_cols.push(format!("l.{}", tc.name));
+                new_cols.push(format!("r.{}", tc.name));
+            }
+        }
+        // Match exact `DualWriteMirror` semantics: during the overlap window, `from_table` still
+        // receives its own organic writes while mirrored rows from `to_table` share the exact
+        // timestamp and shared parent FKs. Deduplicate mirrored rows via `NOT EXISTS`.
+        let mut match_preds: Vec<String> = vec![format!("r.{new_time} = l.{old_time}")];
+        for f_fk in &from_tbl.foreign_keys {
+            if let Some(t_fk) = to_tbl.foreign_keys.iter().find(|tf| tf.references == f_fk.references) {
+                match_preds.push(format!("r.{} IS NOT DISTINCT FROM l.{}", t_fk.column, f_fk.column));
+            }
+        }
+        let union_name = format!("__mig_union{ns}");
+        ctes.push(format!(
+            "{union_name} AS (SELECT {} FROM {old_src} l \
+             WHERE NOT EXISTS (SELECT 1 FROM {new_src} r WHERE {}) \
+             UNION ALL SELECT {} FROM {new_src} r)",
+            old_cols.join(", "),
+            match_preds.join(" AND "),
+            new_cols.join(", ")
+        ));
+        let cte_sql = format!("WITH {}", ctes.join(", "));
+        return Some(CleanedTableView {
+            cte_sql,
+            from_name: union_name,
+            time_col: new_time,
+            elicited_beat_ids: beat_ids,
+            intervention_types: iv_types,
+        });
+    }
+
+    let (cur_src, time_col) =
+        build_single_table_ctes(ctx, table, traps_by_table, ns, &mut ctes, &mut beat_ids, &mut iv_types)?;
     let cte_sql = if ctes.is_empty() { String::new() } else { format!("WITH {}", ctes.join(", ")) };
     Some(CleanedTableView {
         cte_sql,
         from_name: cur_src,
-        time_col: time_col.to_owned(),
+        time_col,
         elicited_beat_ids: beat_ids,
         intervention_types: iv_types,
     })
@@ -684,37 +805,45 @@ pub fn compile_ir_analytical_tasks(
                     };
                     migrations_by_table.insert(from_table.clone(), info.clone());
                     migrations_by_table.insert(to_table.clone(), info.clone());
+                    traps_by_table.entry(from_table.clone()).or_default().migration = Some(info.clone());
                     traps_by_table.entry(to_table.clone()).or_default().migration = Some(info);
+                }
+                Intervention::World(WorldOp::ReversalBurst { table, amount_col, .. }) => {
+                    traps_by_table.entry(table.clone()).or_default().reversals.push(ReversalInfo {
+                        beat_id: beat.id.clone(),
+                        amount_col: amount_col.clone(),
+                    });
                 }
                 _ => {}
             }
         }
     }
 
-    let mut tasks = Vec::new();
+    let mut candidates: Vec<AnalyticalTaskProposal> = Vec::new();
     let mut skipped_reasons = Vec::new();
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Composed multi-trap tasks (tables hit by >= 2 distinct warehouse traps simultaneously).
-    for (key, mut task) in compile_composed_multitrap_tasks(&ctx, &traps_by_table, &mut skipped_reasons) {
-        if tasks.len() >= config.max_tasks {
-            break;
-        }
+    // 1. Composed multi-trap tasks (tables hit by >= 2 distinct traps simultaneously).
+    for (key, task) in compile_composed_multitrap_tasks(&ctx, &traps_by_table, &mut skipped_reasons) {
         if seen_keys.insert(key) {
-            task.task_id = format!("ir_{:03}", tasks.len() + 1);
-            tasks.push(task);
+            candidates.push(task);
         }
     }
 
-    // 2. Per-beat World and Warehouse task families.
+    // 1b. Compositional analytical query shapes (cross-table ratios/funnels, per-entity intensity,
+    //     MoM % drops, H1/H2 share shifts, and point-in-time SCD-2 joins) over cleaned table views.
+    for (key, task) in compile_shape_library(&ctx, &traps_by_table, &mut skipped_reasons) {
+        if seen_keys.insert(key) {
+            candidates.push(task);
+        }
+    }
+
+    // 2. Per-beat World and Warehouse task families across the entire timeline.
     for beat in &timeline.beats {
         if world.start().plus_days(beat.day) > ctx.anchor {
             continue;
         }
         for iv in &beat.interventions {
-            if tasks.len() >= config.max_tasks {
-                break;
-            }
             let batch = compile_intervention(
                 &ctx,
                 beat,
@@ -724,33 +853,104 @@ pub fn compile_ir_analytical_tasks(
                 &traps_by_table,
                 &mut skipped_reasons,
             );
-            for (key, mut task) in batch {
-                if tasks.len() >= config.max_tasks {
-                    break;
-                }
+            for (key, task) in batch {
                 if seen_keys.insert(key) {
-                    task.task_id = format!("ir_{:03}", tasks.len() + 1);
-                    tasks.push(task);
+                    candidates.push(task);
                 }
             }
         }
     }
 
-    // Tier 1 schema-driven relational & maturation tasks (SCD-2 fan-out, nullable-FK drop-off,
-    // and right-censoring on unresolved pending activities).
-    if tasks.len() < config.max_tasks {
-        for (key, mut task) in compile_schema_relational_tasks(&ctx) {
-            if tasks.len() >= config.max_tasks {
-                break;
-            }
-            if seen_keys.insert(key) {
-                task.task_id = format!("ir_{:03}", tasks.len() + 1);
-                tasks.push(task);
-            }
+    // 3. Tier 1 schema-driven relational & maturation tasks (SCD-2 fan-out, nullable-FK drop-off,
+    //    and right-censoring on unresolved pending activities).
+    for (key, task) in compile_schema_relational_tasks(&ctx) {
+        if seen_keys.insert(key) {
+            candidates.push(task);
         }
     }
 
+    let tasks = select_diverse_tasks(candidates, config.max_tasks);
     Ok(IrTaskGenOutcome { tasks, skipped_reasons })
+}
+
+/// Select up to `max_tasks` candidates, prioritizing composed multi-trap tasks (`trap_count >= 2`)
+/// while diversifying across intervention types, narrative beats, and task styles.
+fn select_diverse_tasks(
+    candidates: Vec<AnalyticalTaskProposal>,
+    max_tasks: usize,
+) -> Vec<AnalyticalTaskProposal> {
+    if max_tasks == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    // Collapse redundant tasks from overlapping families that target the exact same beat set,
+    // task style, grain, and output columns (e.g. `composed_multitrap_count` vs `migrate:monthly_count`).
+    let mut seen_shapes: BTreeSet<(Vec<String>, TaskStyle, String, Vec<String>)> = BTreeSet::new();
+    let mut remaining: Vec<Option<AnalyticalTaskProposal>> = candidates
+        .into_iter()
+        .filter(|t| {
+            let mut beats = t.elicited_beat_ids.clone();
+            beats.sort();
+            seen_shapes.insert((beats, t.task_style, t.output_contract.grain.clone(), t.gold_columns.clone()))
+        })
+        .map(Some)
+        .collect();
+
+    let mut selected: Vec<AnalyticalTaskProposal> = Vec::with_capacity(max_tasks.min(remaining.len()));
+    let mut seen_iv_types: BTreeSet<String> = BTreeSet::new();
+    let mut seen_beats: BTreeSet<String> = BTreeSet::new();
+    let mut beat_set_counts: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    let mut n_investigative: usize = 0;
+    let mut n_rollup: usize = 0;
+
+    while selected.len() < max_tasks {
+        let mut best_idx: Option<usize> = None;
+        let mut best_score: i64 = i64::MIN;
+
+        for (idx, slot) in remaining.iter().enumerate() {
+            let Some(task) = slot.as_ref() else { continue };
+            let mut beat_key = task.elicited_beat_ids.clone();
+            beat_key.sort();
+            let same_beats = *beat_set_counts.get(&beat_key).unwrap_or(&0) as i64;
+
+            let mut score: i64 = (task.trap_count as i64) * 90;
+            let unseen_ivs =
+                task.intervention_types.iter().filter(|iv| !seen_iv_types.contains(iv.as_str())).count();
+            score += (unseen_ivs as i64) * 140;
+            let unseen_beats =
+                task.elicited_beat_ids.iter().filter(|b| !seen_beats.contains(b.as_str())).count();
+            score += (unseen_beats as i64) * 70;
+            score -= same_beats * 60;
+            let wants_investigative = n_investigative <= n_rollup;
+            if (task.task_style == TaskStyle::Investigative) == wants_investigative {
+                score += 15;
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(idx) = best_idx else { break };
+        let mut task = remaining[idx].take().expect("selected slot is Some");
+        let mut beat_key = task.elicited_beat_ids.clone();
+        beat_key.sort();
+        *beat_set_counts.entry(beat_key).or_insert(0) += 1;
+        for iv in &task.intervention_types {
+            seen_iv_types.insert(iv.clone());
+        }
+        for b in &task.elicited_beat_ids {
+            seen_beats.insert(b.clone());
+        }
+        if task.task_style == TaskStyle::Investigative {
+            n_investigative += 1;
+        } else {
+            n_rollup += 1;
+        }
+        task.task_id = format!("ir_{:03}", selected.len() + 1);
+        selected.push(task);
+    }
+
+    selected
 }
 
 fn compile_intervention(
@@ -764,7 +964,7 @@ fn compile_intervention(
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     match iv {
         Intervention::Warehouse(WarehouseOp::MigrateTable { from_table, to_table, .. }) => {
-            compile_migrate_family(ctx, beat, from_table, to_table, skipped)
+            compile_migrate_family(ctx, beat, from_table, to_table, traps_by_table, skipped)
         }
         Intervention::Warehouse(WarehouseOp::IngestIncident { table, duration_days, op }) => match op {
             IngestOp::ScaleValue { column, multiplier } if (*multiplier + 1.0).abs() < 1e-6 => {
@@ -793,7 +993,11 @@ fn compile_intervention(
             IngestOp::NullSpike { column, .. } => {
                 let is_fk =
                     ctx.find_table(table).is_some_and(|t| t.foreign_keys.iter().any(|f| f.column == *column));
-                if is_fk { compile_fk_outage_family(ctx, beat, table, column, skipped) } else { Vec::new() }
+                if is_fk {
+                    compile_fk_outage_family(ctx, beat, table, column, traps_by_table, skipped)
+                } else {
+                    Vec::new()
+                }
             }
             IngestOp::DuplicateRow { .. } => compile_duplicate_burst_family(ctx, beat, table, skipped),
             IngestOp::SentinelNull { column, sentinel_value, .. } => {
@@ -824,7 +1028,7 @@ fn compile_intervention(
         }
         Intervention::Warehouse(WarehouseOp::JoinIncident { child_table, fk_column, op, .. }) => match op {
             JoinOp::OrphanFk { .. } | JoinOp::HardDeleteParent { .. } => {
-                compile_fk_outage_family(ctx, beat, child_table, fk_column, skipped)
+                compile_fk_outage_family(ctx, beat, child_table, fk_column, traps_by_table, skipped)
             }
             JoinOp::InactiveParentActivity { .. } => {
                 compile_inactive_parent_family(ctx, beat, child_table, fk_column, skipped)
@@ -851,7 +1055,7 @@ fn compile_intervention(
                 LifecycleOp::ShiftLevel { .. } => Vec::new(),
             },
             WorldOp::ReversalBurst { table, amount_col, .. } => {
-                compile_reversal_burst_family(ctx, beat, table, amount_col, skipped)
+                compile_reversal_burst_family(ctx, beat, table, amount_col, traps_by_table, skipped)
             }
             WorldOp::ShiftNode { table, node, selector, delta_z, .. } => compile_world_regime_shift_family(
                 ctx,
@@ -924,6 +1128,7 @@ fn compile_migrate_family(
     beat: &NarrativeBeat,
     from_table: &str,
     to_table: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
     skipped: &mut Vec<String>,
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     let mut out = Vec::new();
@@ -937,53 +1142,79 @@ fn compile_migrate_family(
         skipped.push(format!("{}: migrate_table '{from_table}->{to_table}' missing table", beat.id));
         return out;
     }
+    let Some(view) = build_cleaned_table_view(ctx, to_table, traps_by_table) else {
+        return out;
+    };
 
     let concept = humanize_table_name(to_table);
-    let count_cte = format!(
-        "WITH cutover AS (SELECT MIN({to_time}) AS t FROM {to_table}), \
-         combined AS (SELECT {from_time} AS ts FROM {from_table}, cutover WHERE {from_time} < cutover.t \
-                      UNION ALL SELECT {to_time} AS ts FROM {to_table})"
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_v = &view.from_name;
+    let v_time = &view.time_col;
+
+    // Monthly count across the unified, cleaned migration view.
+    let gold_monthly = format!(
+        "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month, COUNT(*) AS record_count \
+         FROM {from_v} GROUP BY 1 ORDER BY 1"
     );
-    let gold_count_src =
-        MonthlySource { cte: &count_cte, from: "combined", ts_col: "ts", expr: "*", where_clause: "" };
-    let naive_count_src =
-        MonthlySource { cte: "", from: to_table, ts_col: to_time, expr: "*", where_clause: "" };
-    if let Ok(item) = ctx.emit_monthly_count(
+    let naive_v2_monthly = format!(
+        "SELECT date_trunc('month', {to_time})::DATE AS month, COUNT(*) AS record_count \
+         FROM {to_table} GROUP BY 1 ORDER BY 1"
+    );
+    let naive_union_monthly = format!(
+        "WITH u AS (SELECT {from_time} AS ts FROM {from_table} UNION ALL SELECT {to_time} AS ts FROM {to_table}) \
+         SELECT date_trunc('month', ts)::DATE AS month, COUNT(*) AS record_count FROM u GROUP BY 1 ORDER BY 1"
+    );
+    if let Ok(item) = ctx.try_emit(
         format!("migrate:monthly_count:{from_table}:{to_table}"),
         monthly_count_question(&concept, &ctx.start_day, &ctx.anchor_day),
-        "total records in that month",
-        &gold_count_src,
-        &naive_count_src,
-        &beat.id,
-        "migrate_table",
-    ) {
-        out.push(item);
-    }
-    if let Ok(item) = ctx.emit_extremum_month(
-        format!("migrate:peak_month:{from_table}:{to_table}"),
-        "total volume",
-        &concept,
-        true,
-        "COUNT(*)",
-        "COUNT(*)",
-        &gold_count_src,
-        &naive_count_src,
-        &beat.id,
-        "migrate_table",
+        gold_monthly,
+        &[&naive_v2_monthly, &naive_union_monthly],
+        monthly_int_contract("record_count", "total records in that month"),
+        view.elicited_beat_ids.clone(),
+        view.intervention_types.clone(),
     ) {
         out.push(item);
     }
 
-    if let Some((parent, from_fk, to_fk, cat_col)) = find_shared_parent_category(ctx, from_tbl, to_tbl) {
+    // Investigative peak month across the unified, cleaned migration view.
+    let tie_peak = format!(
+        "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month, COUNT(*)::DOUBLE AS m \
+         FROM {from_v} GROUP BY 1 ORDER BY m DESC LIMIT 2"
+    );
+    let gold_peak = format!(
+        "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month \
+         FROM {from_v} GROUP BY 1 ORDER BY COUNT(*) DESC, 1 ASC LIMIT 1"
+    );
+    let naive_v2_peak = format!(
+        "SELECT date_trunc('month', {to_time})::DATE AS month \
+         FROM {to_table} GROUP BY 1 ORDER BY COUNT(*) DESC, 1 ASC LIMIT 1"
+    );
+    let naive_union_peak = format!(
+        "WITH u AS (SELECT {from_time} AS ts FROM {from_table} UNION ALL SELECT {to_time} AS ts FROM {to_table}) \
+         SELECT date_trunc('month', ts)::DATE AS month FROM u GROUP BY 1 ORDER BY COUNT(*) DESC, 1 ASC LIMIT 1"
+    );
+    if let Ok(item) = ctx.try_emit_investigative(
+        format!("migrate:peak_month:{from_table}:{to_table}"),
+        format!("Which calendar month had the highest total volume for {concept}?"),
+        gold_peak,
+        &tie_peak,
+        &[&naive_v2_peak, &naive_union_peak],
+        single_winner_contract("month", "date", "first day of the winning UTC calendar month"),
+        view.elicited_beat_ids.clone(),
+        view.intervention_types.clone(),
+    ) {
+        out.push(item);
+    }
+
+    if let Some((parent, from_fk, to_fk, cat_col)) = find_shared_parent_category(ctx, from_tbl, to_tbl)
+        && from_fk == to_fk
+    {
         let (p_name, p_pk) = (&parent.name, &parent.pkey);
         let cat_phrase = humanize_column_name(cat_col);
         let parent_concept = humanize_table_name(p_name);
         let gold = format!(
-            "WITH cutover AS (SELECT MIN({to_time}) AS t FROM {to_table}), \
-             combined AS (SELECT {from_fk} AS pid FROM {from_table}, cutover WHERE {from_time} < cutover.t \
-                          UNION ALL SELECT {to_fk} AS pid FROM {to_table}) \
-             SELECT p.{cat_col} AS segment, COUNT(*) AS record_count \
-             FROM combined c JOIN {p_name} p ON p.{p_pk} = c.pid \
+            "{prefix}SELECT p.{cat_col} AS segment, COUNT(*) AS record_count \
+             FROM {from_v} c JOIN {p_name} p ON p.{p_pk} = c.{to_fk} \
              WHERE p.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
         );
         let naive_v2 = format!(
@@ -1001,15 +1232,14 @@ fn compile_migrate_family(
             format!("migrate:by_segment:{from_table}:{to_table}:{cat_col}"),
             format!(
                 "From {} through {} (UTC), how many total {concept} occurred for each \
-                 {parent_concept} {cat_phrase}? Return one row per {cat_phrase} (ordered \
-                 alphabetically) and its total count.",
+                 {parent_concept} {cat_phrase}?",
                 ctx.start_day, ctx.anchor_day
             ),
             gold,
             &[&naive_v2, &naive_union],
             segment_int_contract(&cat_phrase, "record_count", "total records"),
-            vec![beat.id.clone()],
-            vec!["migrate_table".to_owned()],
+            view.elicited_beat_ids.clone(),
+            view.intervention_types.clone(),
         ) {
             out.push(item);
         }
@@ -1022,35 +1252,28 @@ fn compile_migrate_family(
     }) {
         let cname = &num_col.name;
         let col_phrase = humanize_column_name(cname);
-        let avg_cte = format!(
-            "WITH cutover AS (SELECT MIN({to_time}) AS t FROM {to_table}), \
-             combined AS (SELECT {from_time} AS ts, {cname} AS val FROM {from_table}, cutover WHERE {from_time} < cutover.t \
-                          UNION ALL SELECT {to_time} AS ts, {cname} AS val FROM {to_table})"
+        let gold_avg = format!(
+            "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month, \
+             ROUND(AVG({cname})::DOUBLE, 4) AS avg_value \
+             FROM {from_v} WHERE {cname} IS NOT NULL GROUP BY 1 ORDER BY 1"
         );
-        let naive_where = format!("{cname} IS NOT NULL");
-        if let Ok(item) = ctx.emit_monthly_agg(
+        let naive_v2_avg = format!(
+            "SELECT date_trunc('month', {to_time})::DATE AS month, \
+             ROUND(AVG({cname})::DOUBLE, 4) AS avg_value \
+             FROM {to_table} WHERE {cname} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+        if let Ok(item) = ctx.try_emit(
             format!("migrate:monthly_avg:{from_table}:{to_table}:{cname}"),
-            AggOp::Avg,
-            &concept,
-            &col_phrase,
-            &format!("Exclude records with a missing {col_phrase}. "),
-            0.02,
-            &MonthlySource {
-                cte: &avg_cte,
-                from: "combined",
-                ts_col: "ts",
-                expr: "val",
-                where_clause: "val IS NOT NULL",
-            },
-            &MonthlySource {
-                cte: "",
-                from: to_table,
-                ts_col: to_time,
-                expr: cname,
-                where_clause: &naive_where,
-            },
-            &beat.id,
-            "migrate_table",
+            format!(
+                "What was the monthly average {col_phrase} for {concept} from {} through {} (UTC)? \
+                 Exclude records with a missing {col_phrase}.",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold_avg,
+            &[&naive_v2_avg],
+            monthly_float_contract("avg_value", &format!("monthly average {col_phrase}"), 0.02, 1e-6),
+            view.elicited_beat_ids,
+            view.intervention_types,
         ) {
             out.push(item);
         }
@@ -1233,9 +1456,7 @@ fn compile_scale_family(
             format!("scale:by_segment:{table}:{col}:{cat_col}"),
             format!(
                 "From {} through {} (UTC), what was the total and average {col_phrase} for \
-                 {concept} by {parent_concept} {cat_phrase}? Return one row per {cat_phrase} \
-                 (ordered alphabetically) with total and average {col_phrase} rounded to 2 \
-                 decimal places.",
+                 {concept} by {parent_concept} {cat_phrase}?",
                 ctx.start_day, ctx.anchor_day
             ),
             gold,
@@ -1333,8 +1554,7 @@ fn compile_deactivation_family(
             format!("deactivate:current_avg:{table}:{cname}"),
             format!(
                 "As of {} (UTC), what is our current {concept} count and average {col_phrase} by \
-                 {g_phrase}? Return one row per {g_phrase} (ordered alphabetically) with the count \
-                 and average {col_phrase} rounded to 2 decimal places.",
+                 {g_phrase}?",
                 ctx.anchor_day
             ),
             gold,
@@ -1364,8 +1584,7 @@ fn compile_deactivation_family(
             format!("deactivate:current_sum:{table}:{cname}"),
             format!(
                 "As of {} (UTC), what is our current total {col_phrase} across {concept} by \
-                 {g_phrase}? Return one row per {g_phrase} (ordered alphabetically) and its total \
-                 {col_phrase}.",
+                 {g_phrase}?",
                 ctx.anchor_day
             ),
             gold,
@@ -1438,9 +1657,7 @@ fn compile_net_revenue_composed_family(
     let col_phrase = humanize_column_name(acol);
     let question = format!(
         "What was our monthly net (successful) {concept} count and total {col_phrase} \
-         from {} through {} (UTC)? Return one row per calendar month (first day of month) \
-         with the successful count and total {col_phrase} rounded to 2 decimal places, \
-         ordered chronologically.",
+         from {} through {} (UTC)?",
         ctx.start_day, ctx.anchor_day
     );
     match ctx.try_emit(
@@ -1499,9 +1716,7 @@ fn compile_launch_organic_family(
     match ctx.emit_monthly_count(
         format!("launch:organic_monthly:{table}"),
         format!(
-            "What was the monthly organic {concept} volume from {} through {} (UTC)? Return one \
-             row per active calendar month (first day of month) and its count, ordered \
-             chronologically.",
+            "What was the monthly organic {concept} volume from {} through {} (UTC)?",
             ctx.start_day, ctx.anchor_day
         ),
         "monthly organic record count",
@@ -1747,9 +1962,7 @@ fn compile_tz_offset_family(
         format!("tz_offset:monthly_hours:{table}:{aux_time_col}"),
         format!(
             "What was the monthly average elapsed time in hours between {aux_phrase} and creation \
-             time for {concept} from {} through {} (UTC)? Return one row per calendar month \
-             (first day of month) and the average hours rounded to 2 decimal places, ordered \
-             chronologically.",
+             time for {concept} from {} through {} (UTC)?",
             ctx.start_day, ctx.anchor_day
         ),
         gold,
@@ -1795,8 +2008,7 @@ fn compile_category_rename_family(
         format!("cat_rename:segment_count:{table}:{col}"),
         format!(
             "From {} through {} (UTC), how many total {concept} records belong to each \
-             {col_phrase}? Return one row per {col_phrase} (ordered alphabetically) and its \
-             total count.",
+             {col_phrase}?",
             ctx.start_day, ctx.anchor_day
         ),
         gold,
@@ -1886,69 +2098,65 @@ fn compile_fk_outage_family(
     beat: &NarrativeBeat,
     table: &str,
     fk_col: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
     skipped: &mut Vec<String>,
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     let mut out = Vec::new();
-    let Some((tbl, time_col)) = ctx.live_timed_table(table) else { return out };
+    let Some((tbl, _)) = ctx.live_timed_table(table) else { return out };
     let Some(fk) = tbl.foreign_keys.iter().find(|f| f.column == fk_col) else { return out };
     if !ctx.has_table(&fk.references) {
         return out;
     }
     let Some(parent) = ctx.find_table(&fk.references) else { return out };
     let Some(cat_col) = first_category_col(parent) else { return out };
+    let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { return out };
+
+    // If `view` stitched a migration pair, verify `fk_col` is present on both sides.
+    if let Some(mig) = traps_by_table.get(table).and_then(|tr| tr.migration.as_ref())
+        && let Some(from_tbl) = ctx.find_table(&mig.from_table)
+        && let Some(to_tbl) = ctx.find_table(&mig.to_table)
+        && !(from_tbl.columns.iter().any(|c| c.name == fk_col)
+            && to_tbl.columns.iter().any(|c| c.name == fk_col))
+    {
+        return out;
+    }
 
     let (p_name, p_pk) = (&parent.name, &parent.pkey);
     let concept = humanize_table_name(table);
     let parent_concept = humanize_table_name(p_name);
     let cat_phrase = humanize_column_name(cat_col);
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_v = &view.from_name;
 
-    // Monthly total count including unattributed records (LEFT JOIN vs naive INNER JOIN).
-    let gold_monthly = format!(
-        "SELECT date_trunc('month', c.{time_col})::DATE AS month, COUNT(*) AS record_count \
-         FROM {table} c LEFT JOIN {p_name} p ON p.{p_pk} = c.{fk_col} GROUP BY 1 ORDER BY 1"
-    );
-    let naive_monthly = format!(
-        "SELECT date_trunc('month', c.{time_col})::DATE AS month, COUNT(*) AS record_count \
-         FROM {table} c JOIN {p_name} p ON p.{p_pk} = c.{fk_col} GROUP BY 1 ORDER BY 1"
-    );
-    match ctx.try_emit(
-        format!("fk_outage:monthly_count:{table}:{fk_col}"),
-        monthly_count_question(&concept, &ctx.start_day, &ctx.anchor_day),
-        gold_monthly,
-        &[&naive_monthly],
-        monthly_int_contract("record_count", "monthly record count"),
-        vec![beat.id.clone()],
-        vec!["fk_outage".to_owned()],
-    ) {
-        Ok(item) => out.push(item),
-        Err(e) => skipped.push(format!("{}: fk_outage monthly_count ({e})", beat.id)),
-    }
+    let mut beat_ids = view.elicited_beat_ids;
+    let mut iv_types = view.intervention_types;
+    push_provenance(&mut beat_ids, &mut iv_types, &beat.id, "fk_outage");
 
-    // Segment breakdown preserving unattributed rows as 'Unassigned'.
+    // Segment breakdown preserving unattributed rows as 'Unassigned' (LEFT JOIN vs naive INNER JOIN).
     let gold_seg = format!(
-        "SELECT COALESCE(p.{cat_col}, 'Unassigned') AS segment, COUNT(*) AS record_count \
-         FROM {table} c LEFT JOIN {p_name} p ON p.{p_pk} = c.{fk_col} GROUP BY 1 ORDER BY 1"
+        "{prefix}SELECT COALESCE(p.{cat_col}, 'Unassigned') AS segment, COUNT(*) AS record_count \
+         FROM {from_v} c LEFT JOIN {p_name} p ON p.{p_pk} = c.{fk_col} GROUP BY 1 ORDER BY 1"
     );
     let naive_seg = format!(
         "SELECT p.{cat_col} AS segment, COUNT(*) AS record_count \
          FROM {table} c JOIN {p_name} p ON p.{p_pk} = c.{fk_col} \
          WHERE p.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
     );
-    if let Ok(item) = ctx.try_emit(
+    match ctx.try_emit(
         format!("fk_outage:by_segment:{table}:{fk_col}:{cat_col}"),
         format!(
             "From {} through {} (UTC), how many total {concept} occurred for each {parent_concept} \
-             {cat_phrase} (labeling unattributed records as 'Unassigned')? Return one row per \
-             category ordered alphabetically and its total count.",
+             {cat_phrase} (labeling unattributed records as 'Unassigned')?",
             ctx.start_day, ctx.anchor_day
         ),
         gold_seg,
         &[&naive_seg],
         segment_int_contract(&cat_phrase, "record_count", "total records"),
-        vec![beat.id.clone()],
-        vec!["fk_outage".to_owned()],
+        beat_ids,
+        iv_types,
     ) {
-        out.push(item);
+        Ok(item) => out.push(item),
+        Err(e) => skipped.push(format!("{}: fk_outage by_segment ({e})", beat.id)),
     }
     out
 }
@@ -2002,70 +2210,98 @@ fn compile_reversal_burst_family(
     beat: &NarrativeBeat,
     table: &str,
     amount_col: &str,
+    traps_by_table: &BTreeMap<String, TableTraps>,
     skipped: &mut Vec<String>,
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     let mut out = Vec::new();
     let Some((_, time_col)) = ctx.live_timed_table(table) else { return out };
+    let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { return out };
     let concept = humanize_table_name(table);
     let col_phrase = humanize_column_name(amount_col);
+    let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+    let from_v = &view.from_name;
+    let v_time = &view.time_col;
 
-    // Gross order count (excluding negative reversal/credit-memo rows).
-    let pos_where = format!("{amount_col} IS NOT NULL AND {amount_col} > 0");
-    let gold_cnt =
-        MonthlySource { cte: "", from: table, ts_col: time_col, expr: "*", where_clause: &pos_where };
-    let naive_cnt = MonthlySource { cte: "", from: table, ts_col: time_col, expr: "*", where_clause: "" };
-    match ctx.emit_monthly_count(
+    // Monthly count across the cleaned (and, if migrated, unified) view vs raw table.
+    let gold_cnt = format!(
+        "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month, COUNT(*) AS record_count \
+         FROM {from_v} GROUP BY 1 ORDER BY 1"
+    );
+    let naive_cnt = format!(
+        "SELECT date_trunc('month', {time_col})::DATE AS month, COUNT(*) AS record_count \
+         FROM {table} GROUP BY 1 ORDER BY 1"
+    );
+    match ctx.try_emit(
         format!("reversal:gross_monthly_count:{table}:{amount_col}"),
-        format!(
-            "What was the monthly count of gross (non-reversal) {concept} from {} through {} \
-             (UTC)? Return one row per calendar month (first day of month) and its count, ordered \
-             chronologically.",
-            ctx.start_day, ctx.anchor_day
-        ),
-        "monthly non-reversal record count",
-        &gold_cnt,
-        &naive_cnt,
-        &beat.id,
-        "reversal_burst",
+        monthly_count_question(&concept, &ctx.start_day, &ctx.anchor_day),
+        gold_cnt,
+        &[&naive_cnt],
+        monthly_int_contract("record_count", "monthly record count"),
+        view.elicited_beat_ids.clone(),
+        view.intervention_types.clone(),
     ) {
         Ok(item) => out.push(item),
         Err(e) => skipped.push(format!("{}: reversal_burst '{table}.{amount_col}' ({e})", beat.id)),
     }
 
-    if let Ok(item) = ctx.emit_extremum_month(
+    // Investigative peak month.
+    let tie_peak = format!(
+        "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month, COUNT(*)::DOUBLE AS m \
+         FROM {from_v} GROUP BY 1 ORDER BY m DESC LIMIT 2"
+    );
+    let gold_peak = format!(
+        "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month \
+         FROM {from_v} GROUP BY 1 ORDER BY COUNT(*) DESC, 1 ASC LIMIT 1"
+    );
+    let naive_peak = format!(
+        "SELECT date_trunc('month', {time_col})::DATE AS month \
+         FROM {table} GROUP BY 1 ORDER BY COUNT(*) DESC, 1 ASC LIMIT 1"
+    );
+    if let Ok(item) = ctx.try_emit_investigative(
         format!("reversal:peak_month:{table}:{amount_col}"),
-        "gross volume",
-        &concept,
-        true,
-        "COUNT(*)",
-        "COUNT(*)",
-        &gold_cnt,
-        &naive_cnt,
-        &beat.id,
-        "reversal_burst",
+        format!("Which calendar month had the highest volume for {concept}?"),
+        gold_peak,
+        &tie_peak,
+        &[&naive_peak],
+        single_winner_contract("month", "date", "first day of the winning UTC calendar month"),
+        view.elicited_beat_ids.clone(),
+        view.intervention_types.clone(),
     ) {
         out.push(item);
     }
 
-    // Monthly average positive order value (naive AVG includes negative reversal rows).
-    let non_null = format!("{amount_col} IS NOT NULL");
-    let gold_avg =
-        MonthlySource { cte: "", from: table, ts_col: time_col, expr: amount_col, where_clause: &pos_where };
-    let naive_avg =
-        MonthlySource { cte: "", from: table, ts_col: time_col, expr: amount_col, where_clause: &non_null };
-    if let Ok(item) = ctx.emit_monthly_agg(
-        format!("reversal:gross_monthly_avg:{table}:{amount_col}"),
-        AggOp::Avg,
-        &format!("non-reversal {concept}"),
-        &col_phrase,
-        "",
-        0.05,
-        &gold_avg,
-        &naive_avg,
-        &beat.id,
-        "reversal_burst",
-    ) {
-        out.push(item);
+    // Monthly average of `amount_col` — only emit if `amount_col` survives migration (when migrated).
+    let amount_in_view = match traps_by_table.get(table).and_then(|tr| tr.migration.as_ref()) {
+        Some(mig) => {
+            ctx.find_table(&mig.to_table).is_some_and(|t| t.columns.iter().any(|c| c.name == amount_col))
+        }
+        None => true,
+    };
+    if amount_in_view {
+        let gold_avg = format!(
+            "{prefix}SELECT date_trunc('month', {v_time})::DATE AS month, \
+             ROUND(AVG({amount_col})::DOUBLE, 4) AS avg_value \
+             FROM {from_v} WHERE {amount_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+        let naive_avg = format!(
+            "SELECT date_trunc('month', {time_col})::DATE AS month, \
+             ROUND(AVG({amount_col})::DOUBLE, 4) AS avg_value \
+             FROM {table} WHERE {amount_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+        if let Ok(item) = ctx.try_emit(
+            format!("reversal:gross_monthly_avg:{table}:{amount_col}"),
+            format!(
+                "What was the monthly average {col_phrase} for {concept} from {} through {} (UTC)?",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold_avg,
+            &[&naive_avg],
+            monthly_float_contract("avg_value", &format!("monthly average {col_phrase}"), 0.05, 1e-6),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            out.push(item);
+        }
     }
     out
 }
@@ -2136,8 +2372,7 @@ fn compile_scd2_fanout_for_table(
         if let Ok(item) = ctx.try_emit(
             format!("scd2_fanout:by_current_segment:{dim_name}:{c_name}:{cat_col}"),
             format!(
-                "How many total {child_concept} belong to each current {dim_concept} {cat_phrase}? \
-                 Return one row per {cat_phrase} (ordered alphabetically) and its total count."
+                "How many total {child_concept} belong to each current {dim_concept} {cat_phrase}?"
             ),
             gold,
             &[&naive_fanout],
@@ -2234,8 +2469,7 @@ fn compile_schema_relational_tasks(ctx: &IrCtx<'_>) -> Vec<(String, AnalyticalTa
                 format!(
                     "From {} through {} (UTC), how many total {concept} occurred for each \
                      {parent_concept} {cat_phrase} (including unattributed records as \
-                     'Unassigned')? Return one row per category ordered alphabetically and its \
-                     total count.",
+                     'Unassigned')?",
                     ctx.start_day, ctx.anchor_day
                 ),
                 gold_seg,
@@ -2279,9 +2513,7 @@ fn compile_schema_relational_tasks(ctx: &IrCtx<'_>) -> Vec<(String, AnalyticalTa
         if let Ok(item) = ctx.try_emit(
             format!("maturation_lag:monthly_rate:{t_name}"),
             format!(
-                "What was the monthly '{done_st}' rate among resolved {concept} from {} through {} \
-                 (UTC)? Return one row per calendar month (first day of month) and the resolved \
-                 completion rate, ordered chronologically.",
+                "What was the monthly '{done_st}' rate among resolved {concept} from {} through {} (UTC)?",
                 ctx.start_day, ctx.anchor_day
             ),
             gold,
@@ -2371,10 +2603,7 @@ fn detect_pending_and_done_statuses(
 }
 
 fn monthly_count_question(noun: &str, start_day: &str, anchor_day: &str) -> String {
-    format!(
-        "What was the monthly count of {noun} from {start_day} through {anchor_day} (UTC)? \
-         Return one row per calendar month (first day of month) and its count, ordered chronologically."
-    )
+    format!("What was the monthly count of {noun} from {start_day} through {anchor_day} (UTC)?")
 }
 
 fn window_rescale_expr(
@@ -2412,6 +2641,14 @@ fn compile_composed_multitrap_tasks(
 ) -> Vec<(String, AnalyticalTaskProposal)> {
     let mut out = Vec::new();
     for (table, traps) in traps_by_table {
+        // Avoid emitting duplicate composed tasks for both ends of a live migration.
+        if traps
+            .migration
+            .as_ref()
+            .is_some_and(|m| m.from_table == *table && ctx.has_table(&m.to_table))
+        {
+            continue;
+        }
         let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
         if view.intervention_types.len() < 2 || traps.distinct_trap_count() == 0 {
             continue;
@@ -2420,14 +2657,24 @@ fn compile_composed_multitrap_tasks(
         let tbl_label = humanize_table_name(table);
         let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
         let from_t = &view.from_name;
+        let v_time = &view.time_col;
 
-        // 1. Composed monthly numeric KPI (if any numeric column exists).
+        // 1. Composed monthly numeric KPI (if any numeric column exists and survives migration).
         if let Some(col) = traps
             .scales
             .first()
             .map(|s| s.col.as_str())
             .or_else(|| traps.sentinels.first().map(|s| s.col.as_str()))
             .or_else(|| pick_numeric_col(tbl))
+            .filter(|c| match &traps.migration {
+                Some(mig) => {
+                    ctx.find_table(&mig.from_table).is_some_and(|t| t.columns.iter().any(|tc| tc.name == *c))
+                        && ctx
+                            .find_table(&mig.to_table)
+                            .is_some_and(|t| t.columns.iter().any(|tc| tc.name == *c))
+                }
+                None => true,
+            })
         {
             let col_label = humanize_column_name(col);
             let use_avg = !traps.sentinels.is_empty() && traps.scales.is_empty();
@@ -2437,7 +2684,7 @@ fn compile_composed_multitrap_tasks(
                 ("SUM", "total_value", format!("monthly total {col_label}"), format!("total {col_label}"))
             };
             let gold = format!(
-                "{prefix}SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, \
+                "{prefix}SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
                  ROUND({agg}({col})::DOUBLE, 2) AS {role} \
                  FROM {from_t} WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 1"
             );
@@ -2449,8 +2696,7 @@ fn compile_composed_multitrap_tasks(
             match ctx.try_emit(
                 format!("composed_multitrap:{table}:{col}"),
                 format!(
-                    "What is the monthly {phrase} across clean {tbl_label} records, \
-                     ordered by UTC calendar month?"
+                    "What is the monthly {phrase} for {tbl_label} (UTC)?"
                 ),
                 gold,
                 &[&naive],
@@ -2463,9 +2709,9 @@ fn compile_composed_multitrap_tasks(
             }
         }
 
-        // 2. Composed monthly clean row count (catches duplicates + test leaks + inactive-parent ghosts).
+        // 2. Composed monthly row count (catches duplicates + migrations + reversals + test leaks + inactive-parent ghosts).
         let gold_cnt = format!(
-            "{prefix}SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, \
+            "{prefix}SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
              COUNT(*)::BIGINT AS record_count FROM {from_t} GROUP BY 1 ORDER BY 1"
         );
         let naive_cnt = format!(
@@ -2474,18 +2720,1466 @@ fn compile_composed_multitrap_tasks(
         );
         match ctx.try_emit(
             format!("composed_multitrap_count:{table}"),
-            format!(
-                "What is the monthly count of valid {tbl_label} records, \
-                 ordered by UTC calendar month?"
-            ),
+            format!("What is the monthly count of {tbl_label} (UTC)?"),
             gold_cnt,
             &[&naive_cnt],
-            monthly_int_contract("record_count", &format!("monthly valid {tbl_label} count")),
+            monthly_int_contract("record_count", &format!("monthly {tbl_label} count")),
             view.elicited_beat_ids.clone(),
             view.intervention_types.clone(),
         ) {
             Ok(item) => out.push(item),
             Err(e) => skipped.push(format!("composed_multitrap_count:{table}: {e}")),
+        }
+    }
+    out
+}
+
+/// Join zero or more `WITH ...` CTE strings (stripping any leading `"WITH "`) and return the
+/// prefix for subsequent CTEs (`"WITH "` if none, or `"WITH a, b, "` if non-empty).
+fn join_cte_prefix(parts: &[&str]) -> String {
+    let bodies: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.strip_prefix("WITH ").unwrap_or(trimmed))
+            }
+        })
+        .collect();
+    if bodies.is_empty() { "WITH ".to_owned() } else { format!("WITH {}, ", bodies.join(", ")) }
+}
+
+fn col_survives_migration(ctx: &IrCtx<'_>, traps: Option<&TableTraps>, col: &str) -> bool {
+    match traps.and_then(|tr| tr.migration.as_ref()) {
+        Some(mig) => {
+            ctx.find_table(&mig.from_table).is_some_and(|t| t.columns.iter().any(|tc| tc.name == col))
+                && ctx.find_table(&mig.to_table).is_some_and(|t| t.columns.iter().any(|tc| tc.name == col))
+        }
+        None => true,
+    }
+}
+
+fn is_migrated_old_table(ctx: &IrCtx<'_>, traps_by_table: &BTreeMap<String, TableTraps>, table: &str) -> bool {
+    traps_by_table
+        .get(table)
+        .and_then(|tr| tr.migration.as_ref())
+        .is_some_and(|m| m.from_table == table && ctx.has_table(&m.to_table))
+}
+
+fn merge_provenance(
+    a_beats: &[String],
+    a_ivs: &[String],
+    b_beats: &[String],
+    b_ivs: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut beats = a_beats.to_vec();
+    let mut ivs = a_ivs.to_vec();
+    for b in b_beats {
+        if !beats.iter().any(|x| x == b) {
+            beats.push(b.clone());
+        }
+    }
+    for iv in b_ivs {
+        if !ivs.iter().any(|x| x == iv) {
+            ivs.push(iv.clone());
+        }
+    }
+    (beats, ivs)
+}
+
+/// Compositional analytical query shapes built directly over [`build_cleaned_table_view_tagged`]:
+/// 1. Cross-table ratios / funnels (2 fact tables sharing a parent FK).
+/// 2. Per-entity intensity (`COUNT(*) / COUNT(DISTINCT parent_fk)`).
+/// 3. Period-over-period `MoM` % drop & H1/H2 segment share shift.
+/// 4. Point-in-time (`AS OF` event time) SCD-2 dimension joins.
+/// 5. Cohort 30-day repeat-activity retention.
+/// 6. Top-K concentration / Pareto share.
+/// 7. Threshold breach rate / SLA compliance.
+/// 8. Inter-event latency (`LAG` per entity).
+/// 9. Trailing 3-month baseline anomaly.
+/// 10. Multi-hop star-schema grandparent rollups.
+/// 11. First-touch attribution.
+/// 12. Mean-to-median skew ratio.
+///
+/// Every emitted task is verified in `DuckDB` so the exact same query against raw table(s) fails.
+fn compile_shape_library(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    out.extend(compile_cross_table_ratio_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_cross_table_metric_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_per_entity_intensity_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_period_and_share_shift_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_scd2_pit_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_cohort_retention_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_concentration_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_threshold_breach_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_inter_event_latency_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_trailing_anomaly_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_grandparent_rollup_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_first_touch_shapes(ctx, traps_by_table, skipped));
+    out.extend(compile_skew_ratio_shapes(ctx, traps_by_table, skipped));
+    out
+}
+
+/// Shape 1: Cross-table monthly conversion/ratio & top-segment ratio across two fact tables.
+fn compile_cross_table_ratio_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let live_facts: Vec<(&Table, &str)> = ctx
+        .world
+        .schema
+        .tables
+        .iter()
+        .filter(|t| !t.name.starts_with("dim_") && !t.foreign_keys.is_empty())
+        .filter(|t| !is_migrated_old_table(ctx, traps_by_table, &t.name))
+        .filter_map(|t| ctx.live_timed_table(&t.name))
+        .collect();
+
+    for (i, (num_tbl, num_raw_time)) in live_facts.iter().enumerate() {
+        for (j, (den_tbl, den_raw_time)) in live_facts.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let num_traps = traps_by_table.get(&num_tbl.name);
+            let den_traps = traps_by_table.get(&den_tbl.name);
+            let has_any_trap = num_traps.is_some_and(|tr| tr.distinct_trap_count() > 0)
+                || den_traps.is_some_and(|tr| tr.distinct_trap_count() > 0);
+            if !has_any_trap {
+                continue;
+            }
+            // Only pair fact tables that share a parent dimension (natural funnel/ratio relationship).
+            let Some((parent, num_fk, den_fk, cat_col)) = find_shared_parent_category(ctx, num_tbl, den_tbl)
+            else {
+                continue;
+            };
+            if !col_survives_migration(ctx, num_traps, num_fk)
+                || !col_survives_migration(ctx, den_traps, den_fk)
+            {
+                continue;
+            }
+            let Some(num_view) = build_cleaned_table_view_tagged(ctx, &num_tbl.name, traps_by_table, "_num")
+            else {
+                continue;
+            };
+            let Some(den_view) = build_cleaned_table_view_tagged(ctx, &den_tbl.name, traps_by_table, "_den")
+            else {
+                continue;
+            };
+            let (beats, ivs) = merge_provenance(
+                &num_view.elicited_beat_ids,
+                &num_view.intervention_types,
+                &den_view.elicited_beat_ids,
+                &den_view.intervention_types,
+            );
+            if ivs.is_empty() {
+                continue;
+            }
+
+            let num_label = humanize_table_name(&num_tbl.name);
+            let den_label = humanize_table_name(&den_tbl.name);
+            let cte_head = join_cte_prefix(&[&num_view.cte_sql, &den_view.cte_sql]);
+
+            // 1a. Monthly ratio of `num_tbl` to `den_tbl`.
+            let gold_monthly = format!(
+                "{cte_head}__nm AS (SELECT CAST(DATE_TRUNC('month', {}) AS DATE) AS month, COUNT(*)::DOUBLE AS n \
+                 FROM {} GROUP BY 1), \
+                 __dm AS (SELECT CAST(DATE_TRUNC('month', {}) AS DATE) AS month, COUNT(*)::DOUBLE AS d \
+                 FROM {} GROUP BY 1) \
+                 SELECT n.month, ROUND(n.n / d.d, 4) AS ratio \
+                 FROM __nm n JOIN __dm d ON d.month = n.month \
+                 WHERE d.d > 0 ORDER BY 1",
+                num_view.time_col, num_view.from_name, den_view.time_col, den_view.from_name
+            );
+            let naive_monthly = format!(
+                "WITH __nm AS (SELECT CAST(DATE_TRUNC('month', {num_raw_time}) AS DATE) AS month, COUNT(*)::DOUBLE AS n \
+                 FROM {} GROUP BY 1), \
+                 __dm AS (SELECT CAST(DATE_TRUNC('month', {den_raw_time}) AS DATE) AS month, COUNT(*)::DOUBLE AS d \
+                 FROM {} GROUP BY 1) \
+                 SELECT n.month, ROUND(n.n / d.d, 4) AS ratio \
+                 FROM __nm n JOIN __dm d ON d.month = n.month \
+                 WHERE d.d > 0 ORDER BY 1",
+                num_tbl.name, den_tbl.name
+            );
+            match ctx.try_emit(
+                format!("shape:ratio_monthly:{}:{}", num_tbl.name, den_tbl.name),
+                format!(
+                    "From {} through {} (UTC), what was the monthly ratio of {num_label} to \
+                     {den_label} (count of {num_label} divided by count of {den_label})?",
+                    ctx.start_day, ctx.anchor_day
+                ),
+                gold_monthly,
+                &[&naive_monthly],
+                monthly_float_contract(
+                    "ratio",
+                    &format!("monthly ratio of {num_label} to {den_label}"),
+                    1e-2,
+                    1e-3,
+                ),
+                beats.clone(),
+                ivs.clone(),
+            ) {
+                Ok(item) => out.push(item),
+                Err(e) => skipped.push(format!("shape:ratio_monthly:{}:{}: {e}", num_tbl.name, den_tbl.name)),
+            }
+
+            // 1b. Investigative: which shared-parent segment had the highest ratio?
+            let p_name = &parent.name;
+            let p_pk = &parent.pkey;
+            let parent_label = humanize_table_name(p_name);
+            let cat_label = humanize_column_name(cat_col);
+            let tie_seg = format!(
+                "{cte_head}__ns AS (SELECT p.{cat_col} AS segment, COUNT(*)::DOUBLE AS n \
+                 FROM {} c JOIN {p_name} p ON p.{p_pk} = c.{num_fk} WHERE p.{cat_col} IS NOT NULL GROUP BY 1), \
+                 __ds AS (SELECT p.{cat_col} AS segment, COUNT(*)::DOUBLE AS d \
+                 FROM {} c JOIN {p_name} p ON p.{p_pk} = c.{den_fk} WHERE p.{cat_col} IS NOT NULL GROUP BY 1) \
+                 SELECT n.segment, (n.n / d.d) AS ratio \
+                 FROM __ns n JOIN __ds d ON d.segment = n.segment \
+                 WHERE d.d >= 5 ORDER BY ratio DESC, n.segment ASC LIMIT 2",
+                num_view.from_name, den_view.from_name
+            );
+            let gold_seg = format!(
+                "{cte_head}__ns AS (SELECT p.{cat_col} AS segment, COUNT(*)::DOUBLE AS n \
+                 FROM {} c JOIN {p_name} p ON p.{p_pk} = c.{num_fk} WHERE p.{cat_col} IS NOT NULL GROUP BY 1), \
+                 __ds AS (SELECT p.{cat_col} AS segment, COUNT(*)::DOUBLE AS d \
+                 FROM {} c JOIN {p_name} p ON p.{p_pk} = c.{den_fk} WHERE p.{cat_col} IS NOT NULL GROUP BY 1) \
+                 SELECT n.segment FROM __ns n JOIN __ds d ON d.segment = n.segment \
+                 WHERE d.d >= 5 ORDER BY (n.n / d.d) DESC, n.segment ASC LIMIT 1",
+                num_view.from_name, den_view.from_name
+            );
+            let naive_seg = format!(
+                "WITH __ns AS (SELECT p.{cat_col} AS segment, COUNT(*)::DOUBLE AS n \
+                 FROM {} c JOIN {p_name} p ON p.{p_pk} = c.{num_fk} WHERE p.{cat_col} IS NOT NULL GROUP BY 1), \
+                 __ds AS (SELECT p.{cat_col} AS segment, COUNT(*)::DOUBLE AS d \
+                 FROM {} c JOIN {p_name} p ON p.{p_pk} = c.{den_fk} WHERE p.{cat_col} IS NOT NULL GROUP BY 1) \
+                 SELECT n.segment FROM __ns n JOIN __ds d ON d.segment = n.segment \
+                 WHERE d.d >= 5 ORDER BY (n.n / d.d) DESC, n.segment ASC LIMIT 1",
+                num_tbl.name, den_tbl.name
+            );
+            if let Ok(item) = ctx.try_emit_investigative(
+                format!("shape:ratio_top_segment:{}:{}:{cat_col}", num_tbl.name, den_tbl.name),
+                format!(
+                    "Which {parent_label} {cat_label} had the highest ratio of {num_label} to {den_label}?"
+                ),
+                gold_seg,
+                &tie_seg,
+                &[&naive_seg],
+                single_winner_contract("segment", "string", &format!("{cat_label} with highest ratio")),
+                beats,
+                ivs,
+            ) {
+                out.push(item);
+            }
+            // Emit at most one ratio pair per numerator table to avoid combinatorial blow-up.
+            break;
+        }
+    }
+    out
+}
+
+/// Cross-table metric shapes spanning two *distinct* trapped tables `(A, B)`, with strict
+/// leave-one-out verification: `naive_both` (raw A + raw B), `partial_a_only` (clean A + raw B),
+/// and `partial_b_only` (raw A + clean B) must ALL fail to match `gold_df`.
+fn compile_cross_table_metric_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    struct TableMetric {
+        agg_expr: String,
+        where_sql: String,
+        phrase: String,
+        col_tag: String,
+    }
+
+    let pick_metric = |tbl: &Table, traps: &TableTraps| -> TableMetric {
+        if let Some(sc) =
+            traps.scales.first().filter(|s| col_survives_migration(ctx, Some(traps), &s.col))
+        {
+            let col = &sc.col;
+            TableMetric {
+                agg_expr: format!("SUM({col}::DOUBLE)"),
+                where_sql: format!(" WHERE {col} IS NOT NULL"),
+                phrase: format!("total {} ({})", humanize_column_name(col), humanize_table_name(&tbl.name)),
+                col_tag: col.clone(),
+            }
+        } else if let Some(sn) =
+            traps.sentinels.first().filter(|s| col_survives_migration(ctx, Some(traps), &s.col))
+        {
+            let col = &sn.col;
+            TableMetric {
+                agg_expr: format!("SUM({col}::DOUBLE)"),
+                where_sql: format!(" WHERE {col} IS NOT NULL"),
+                phrase: format!("total {} ({})", humanize_column_name(col), humanize_table_name(&tbl.name)),
+                col_tag: col.clone(),
+            }
+        } else {
+            TableMetric {
+                agg_expr: "COUNT(*)::DOUBLE".to_owned(),
+                where_sql: String::new(),
+                phrase: format!("{} count", humanize_table_name(&tbl.name)),
+                col_tag: "count".to_owned(),
+            }
+        }
+    };
+
+    let mut trapped_tables: Vec<(&Table, &str, &TableTraps)> = ctx
+        .world
+        .schema
+        .tables
+        .iter()
+        .filter(|t| !t.name.starts_with("dim_"))
+        .filter(|t| !is_migrated_old_table(ctx, traps_by_table, &t.name))
+        .filter_map(|t| {
+            let traps = traps_by_table.get(&t.name)?;
+            if traps.distinct_trap_count() == 0 {
+                return None;
+            }
+            let (tbl, raw_time) = ctx.live_timed_table(&t.name)?;
+            Some((tbl, raw_time, traps))
+        })
+        .collect();
+    trapped_tables.sort_by_key(|a| std::cmp::Reverse(a.2.distinct_trap_count()));
+
+    let mut out = Vec::new();
+    for i in 0..trapped_tables.len() {
+        for j in (i + 1)..trapped_tables.len() {
+            let (tbl_a, raw_a_time, traps_a) = trapped_tables[i];
+            let (tbl_b, raw_b_time, traps_b) = trapped_tables[j];
+
+            // Only pair tables that are relationally connected (share a parent dimension or
+            // reference one another) so the resulting cross-table ratio is a coherent business KPI.
+            let related = tbl_a.foreign_keys.iter().any(|fa| {
+                fa.references == tbl_b.name
+                    || tbl_b.foreign_keys.iter().any(|fb| fb.references == fa.references)
+            }) || tbl_b.foreign_keys.iter().any(|fb| fb.references == tbl_a.name);
+            if !related {
+                continue;
+            }
+
+            let Some(view_a) = build_cleaned_table_view_tagged(ctx, &tbl_a.name, traps_by_table, "_xa") else {
+                continue;
+            };
+            let Some(view_b) = build_cleaned_table_view_tagged(ctx, &tbl_b.name, traps_by_table, "_xb") else {
+                continue;
+            };
+            if view_a.intervention_types.is_empty() || view_b.intervention_types.is_empty() {
+                continue;
+            }
+
+            let met_a = pick_metric(tbl_a, traps_a);
+            let met_b = pick_metric(tbl_b, traps_b);
+            let (beats, ivs) = merge_provenance(
+                &view_a.elicited_beat_ids,
+                &view_a.intervention_types,
+                &view_b.elicited_beat_ids,
+                &view_b.intervention_types,
+            );
+
+            // Helper to build monthly ratio SQL for any (A_src, B_src) combination.
+            let build_monthly = |cte_parts: &[&str], a_from: &str, a_t: &str, b_from: &str, b_t: &str| {
+                let head = join_cte_prefix(cte_parts);
+                format!(
+                    "{head}__ma AS (SELECT CAST(DATE_TRUNC('month', {a_t}) AS DATE) AS month, \
+                     {} AS va FROM {a_from}{} GROUP BY 1), \
+                     __mb AS (SELECT CAST(DATE_TRUNC('month', {b_t}) AS DATE) AS month, \
+                     {} AS vb FROM {b_from}{} GROUP BY 1) \
+                     SELECT a.month, ROUND(a.va / b.vb, 4) AS ratio \
+                     FROM __ma a JOIN __mb b ON b.month = a.month \
+                     WHERE b.vb > 0 ORDER BY 1",
+                    met_a.agg_expr, met_a.where_sql, met_b.agg_expr, met_b.where_sql
+                )
+            };
+
+            let gold_m = build_monthly(
+                &[&view_a.cte_sql, &view_b.cte_sql],
+                &view_a.from_name,
+                &view_a.time_col,
+                &view_b.from_name,
+                &view_b.time_col,
+            );
+            let naive_both_m = build_monthly(&[], &tbl_a.name, raw_a_time, &tbl_b.name, raw_b_time);
+            let partial_a_m = build_monthly(
+                &[&view_a.cte_sql],
+                &view_a.from_name,
+                &view_a.time_col,
+                &tbl_b.name,
+                raw_b_time,
+            );
+            let partial_b_m = build_monthly(
+                &[&view_b.cte_sql],
+                &tbl_a.name,
+                raw_a_time,
+                &view_b.from_name,
+                &view_b.time_col,
+            );
+
+            match ctx.try_emit(
+                format!("shape:xtable_monthly_ratio:{}:{}:{}:{}", tbl_a.name, met_a.col_tag, tbl_b.name, met_b.col_tag),
+                format!(
+                    "From {} through {} (UTC), what was the monthly ratio of {} divided by {}?",
+                    ctx.start_day, ctx.anchor_day, met_a.phrase, met_b.phrase
+                ),
+                gold_m,
+                &[&naive_both_m, &partial_a_m, &partial_b_m],
+                monthly_float_contract(
+                    "ratio",
+                    &format!("monthly ratio of {} to {}", met_a.phrase, met_b.phrase),
+                    1e-2,
+                    1e-3,
+                ),
+                beats.clone(),
+                ivs.clone(),
+            ) {
+                Ok(item) => out.push(item),
+                Err(e) => skipped.push(format!("shape:xtable_monthly_ratio:{}:{}: {e}", tbl_a.name, tbl_b.name)),
+            }
+
+            // If both trapped tables share a parent dimension with a category column, also emit a
+            // segment-level cross-table ratio with strict 3-way leave-one-out verification.
+            if let Some((parent, fk_a, fk_b, cat_col)) = find_shared_parent_category(ctx, tbl_a, tbl_b)
+                && col_survives_migration(ctx, Some(traps_a), fk_a)
+                && col_survives_migration(ctx, Some(traps_b), fk_b)
+            {
+                let p_name = &parent.name;
+                let p_pk = &parent.pkey;
+                let parent_label = humanize_table_name(p_name);
+                let cat_label = humanize_column_name(cat_col);
+
+                let build_seg = |cte_parts: &[&str], a_from: &str, b_from: &str| {
+                    let head = join_cte_prefix(cte_parts);
+                    let wa = if met_a.where_sql.is_empty() {
+                        format!(" WHERE p.{cat_col} IS NOT NULL")
+                    } else {
+                        format!("{} AND p.{cat_col} IS NOT NULL", met_a.where_sql)
+                    };
+                    let wb = if met_b.where_sql.is_empty() {
+                        format!(" WHERE p.{cat_col} IS NOT NULL")
+                    } else {
+                        format!("{} AND p.{cat_col} IS NOT NULL", met_b.where_sql)
+                    };
+                    format!(
+                        "{head}__sa AS (SELECT p.{cat_col} AS segment, {} AS va \
+                         FROM {a_from} c JOIN {p_name} p ON p.{p_pk} = c.{fk_a}{wa} GROUP BY 1), \
+                         __sb AS (SELECT p.{cat_col} AS segment, {} AS vb \
+                         FROM {b_from} c JOIN {p_name} p ON p.{p_pk} = c.{fk_b}{wb} GROUP BY 1) \
+                         SELECT a.segment, ROUND(a.va / b.vb, 4) AS ratio \
+                         FROM __sa a JOIN __sb b ON b.segment = a.segment \
+                         WHERE b.vb > 0 ORDER BY 1",
+                        met_a.agg_expr, met_b.agg_expr
+                    )
+                };
+
+                let gold_s = build_seg(&[&view_a.cte_sql, &view_b.cte_sql], &view_a.from_name, &view_b.from_name);
+                let naive_both_s = build_seg(&[], &tbl_a.name, &tbl_b.name);
+                let partial_a_s = build_seg(&[&view_a.cte_sql], &view_a.from_name, &tbl_b.name);
+                let partial_b_s = build_seg(&[&view_b.cte_sql], &tbl_a.name, &view_b.from_name);
+
+                let contract = OutputContract {
+                    grain: format!("one row per {cat_label}"),
+                    columns: vec![
+                        col_spec("segment", "string", &format!("{cat_label} value")),
+                        col_spec("ratio", "float", &format!("ratio of {} to {}", met_a.phrase, met_b.phrase)),
+                    ],
+                    ordered: true,
+                    order_by_roles: vec!["segment".to_owned()],
+                    rtol: 1e-2,
+                    atol: 1e-3,
+                    allow_percent_scale: false,
+                };
+                match ctx.try_emit(
+                    format!("shape:xtable_seg_ratio:{}:{}:{cat_col}", tbl_a.name, tbl_b.name),
+                    format!(
+                        "From {} through {} (UTC), for each {parent_label} {cat_label}, what was \
+                         the ratio of {} divided by {}?",
+                        ctx.start_day, ctx.anchor_day, met_a.phrase, met_b.phrase
+                    ),
+                    gold_s,
+                    &[&naive_both_s, &partial_a_s, &partial_b_s],
+                    contract,
+                    beats,
+                    ivs,
+                ) {
+                    Ok(item) => out.push(item),
+                    Err(e) => skipped.push(format!("shape:xtable_seg_ratio:{}:{}: {e}", tbl_a.name, tbl_b.name)),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Shape 2: Monthly per-entity intensity (`COUNT(*) / COUNT(DISTINCT parent_fk)`).
+fn compile_per_entity_intensity_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(fk) = tbl
+            .foreign_keys
+            .iter()
+            .find(|f| ctx.has_table(&f.references) && col_survives_migration(ctx, Some(traps), &f.column))
+        else {
+            continue;
+        };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let tbl_label = humanize_table_name(table);
+        let parent_label = humanize_table_name(&fk.references);
+        let fk_col = &fk.column;
+        let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+
+        let gold = format!(
+            "{prefix}SELECT CAST(DATE_TRUNC('month', {}) AS DATE) AS month, \
+             ROUND(COUNT(*)::DOUBLE / NULLIF(COUNT(DISTINCT {fk_col}), 0), 2) AS avg_per_entity \
+             FROM {} WHERE {fk_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+            view.time_col, view.from_name
+        );
+        let naive = format!(
+            "SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, \
+             ROUND(COUNT(*)::DOUBLE / NULLIF(COUNT(DISTINCT {fk_col}), 0), 2) AS avg_per_entity \
+             FROM {table} WHERE {fk_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+        match ctx.try_emit(
+            format!("shape:intensity_monthly:{table}:{fk_col}"),
+            format!(
+                "What was the monthly average number of {tbl_label} per active {parent_label} \
+                 from {} through {} (UTC)?",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold,
+            &[&naive],
+            monthly_float_contract(
+                "avg_per_entity",
+                &format!("monthly average {tbl_label} per active {parent_label}"),
+                1e-2,
+                1e-2,
+            ),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:intensity_monthly:{table}:{fk_col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 3: Sharpest `MoM` % decrease on a trapped metric + H1 vs. H2 segment share shift.
+fn compile_period_and_share_shift_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let total_days = (ctx.anchor - ctx.world.start()).as_days();
+    let mid_day = iso_date(ctx.world.start().plus_days(total_days * 0.5));
+
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let tbl_label = humanize_table_name(table);
+        let cte_head = join_cte_prefix(&[&view.cte_sql]);
+
+        // 3a. Investigative: sharpest MoM % decrease in average numeric metric.
+        if let Some(col) = traps
+            .scales
+            .first()
+            .map(|s| s.col.as_str())
+            .filter(|c| col_survives_migration(ctx, Some(traps), c))
+            .or_else(|| {
+                traps
+                    .sentinels
+                    .first()
+                    .map(|s| s.col.as_str())
+                    .filter(|c| col_survives_migration(ctx, Some(traps), c))
+            })
+            .or_else(|| pick_numeric_col(tbl).filter(|c| col_survives_migration(ctx, Some(traps), c)))
+        {
+            let col_label = humanize_column_name(col);
+            let tie_sql = format!(
+                "{cte_head}__m AS (SELECT CAST(DATE_TRUNC('month', {}) AS DATE) AS month, \
+                 AVG({col}::DOUBLE) AS v FROM {} WHERE {col} IS NOT NULL GROUP BY 1), \
+                 __d AS (SELECT month, (v - LAG(v) OVER (ORDER BY month)) / NULLIF(LAG(v) OVER (ORDER BY month), 0) AS pct \
+                 FROM __m) \
+                 SELECT month, pct FROM __d WHERE pct IS NOT NULL ORDER BY pct ASC, month ASC LIMIT 2",
+                view.time_col, view.from_name
+            );
+            let gold = format!(
+                "{cte_head}__m AS (SELECT CAST(DATE_TRUNC('month', {}) AS DATE) AS month, \
+                 AVG({col}::DOUBLE) AS v FROM {} WHERE {col} IS NOT NULL GROUP BY 1), \
+                 __d AS (SELECT month, (v - LAG(v) OVER (ORDER BY month)) / NULLIF(LAG(v) OVER (ORDER BY month), 0) AS pct \
+                 FROM __m) \
+                 SELECT month FROM __d WHERE pct IS NOT NULL ORDER BY pct ASC, month ASC LIMIT 1",
+                view.time_col, view.from_name
+            );
+            let naive = format!(
+                "WITH __m AS (SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, \
+                 AVG({col}::DOUBLE) AS v FROM {table} WHERE {col} IS NOT NULL GROUP BY 1), \
+                 __d AS (SELECT month, (v - LAG(v) OVER (ORDER BY month)) / NULLIF(LAG(v) OVER (ORDER BY month), 0) AS pct \
+                 FROM __m) \
+                 SELECT month FROM __d WHERE pct IS NOT NULL ORDER BY pct ASC, month ASC LIMIT 1"
+            );
+            match ctx.try_emit_investigative(
+                format!("shape:mom_pct_drop:{table}:{col}"),
+                format!(
+                    "Which UTC calendar month experienced the largest month-over-month percentage \
+                     decrease in average {col_label} for {tbl_label}?"
+                ),
+                gold,
+                &tie_sql,
+                &[&naive],
+                single_winner_contract(
+                    "month",
+                    "date",
+                    "first day of UTC calendar month with largest MoM % decrease",
+                ),
+                view.elicited_beat_ids.clone(),
+                view.intervention_types.clone(),
+            ) {
+                Ok(item) => out.push(item),
+                Err(e) => skipped.push(format!("shape:mom_pct_drop:{table}:{col}: {e}")),
+            }
+        }
+
+        // 3b. Investigative: H1 vs H2 segment share shift (hits rename_category, migrations, etc.).
+        if let Some(cat_col) = traps
+            .cat_renames
+            .first()
+            .map(|c| c.col.as_str())
+            .filter(|c| col_survives_migration(ctx, Some(traps), c))
+            .or_else(|| first_category_col(tbl).filter(|c| col_survives_migration(ctx, Some(traps), c)))
+        {
+            let cat_label = humanize_column_name(cat_col);
+            let tie_sql = format!(
+                "{cte_head}__b AS (SELECT {cat_col} AS segment, COUNT(*)::DOUBLE AS n FROM {} \
+                 WHERE {} < DATE '{mid_day}' AND {cat_col} IS NOT NULL GROUP BY 1), \
+                 __a AS (SELECT {cat_col} AS segment, COUNT(*)::DOUBLE AS n FROM {} \
+                 WHERE {} >= DATE '{mid_day}' AND {cat_col} IS NOT NULL GROUP BY 1), \
+                 __tb AS (SELECT SUM(n) AS tot FROM __b), \
+                 __ta AS (SELECT SUM(n) AS tot FROM __a), \
+                 __s AS (SELECT COALESCE(a.segment, b.segment) AS segment, \
+                   COALESCE(a.n, 0.0) / NULLIF(ta.tot, 0.0) - COALESCE(b.n, 0.0) / NULLIF(tb.tot, 0.0) AS delta \
+                   FROM __a a FULL OUTER JOIN __b b ON a.segment = b.segment, __ta ta, __tb tb) \
+                 SELECT segment, delta FROM __s WHERE delta IS NOT NULL ORDER BY delta DESC, segment ASC LIMIT 2",
+                view.from_name, view.time_col, view.from_name, view.time_col
+            );
+            let gold = format!(
+                "{cte_head}__b AS (SELECT {cat_col} AS segment, COUNT(*)::DOUBLE AS n FROM {} \
+                 WHERE {} < DATE '{mid_day}' AND {cat_col} IS NOT NULL GROUP BY 1), \
+                 __a AS (SELECT {cat_col} AS segment, COUNT(*)::DOUBLE AS n FROM {} \
+                 WHERE {} >= DATE '{mid_day}' AND {cat_col} IS NOT NULL GROUP BY 1), \
+                 __tb AS (SELECT SUM(n) AS tot FROM __b), \
+                 __ta AS (SELECT SUM(n) AS tot FROM __a), \
+                 __s AS (SELECT COALESCE(a.segment, b.segment) AS segment, \
+                   COALESCE(a.n, 0.0) / NULLIF(ta.tot, 0.0) - COALESCE(b.n, 0.0) / NULLIF(tb.tot, 0.0) AS delta \
+                   FROM __a a FULL OUTER JOIN __b b ON a.segment = b.segment, __ta ta, __tb tb) \
+                 SELECT segment FROM __s WHERE delta IS NOT NULL ORDER BY delta DESC, segment ASC LIMIT 1",
+                view.from_name, view.time_col, view.from_name, view.time_col
+            );
+            let naive = format!(
+                "WITH __b AS (SELECT {cat_col} AS segment, COUNT(*)::DOUBLE AS n FROM {table} \
+                 WHERE {raw_time} < DATE '{mid_day}' AND {cat_col} IS NOT NULL GROUP BY 1), \
+                 __a AS (SELECT {cat_col} AS segment, COUNT(*)::DOUBLE AS n FROM {table} \
+                 WHERE {raw_time} >= DATE '{mid_day}' AND {cat_col} IS NOT NULL GROUP BY 1), \
+                 __tb AS (SELECT SUM(n) AS tot FROM __b), \
+                 __ta AS (SELECT SUM(n) AS tot FROM __a), \
+                 __s AS (SELECT COALESCE(a.segment, b.segment) AS segment, \
+                   COALESCE(a.n, 0.0) / NULLIF(ta.tot, 0.0) - COALESCE(b.n, 0.0) / NULLIF(tb.tot, 0.0) AS delta \
+                   FROM __a a FULL OUTER JOIN __b b ON a.segment = b.segment, __ta ta, __tb tb) \
+                 SELECT segment FROM __s WHERE delta IS NOT NULL ORDER BY delta DESC, segment ASC LIMIT 1"
+            );
+            if let Ok(item) = ctx.try_emit_investigative(
+                format!("shape:share_shift:{table}:{cat_col}"),
+                format!(
+                    "Comparing the period before {mid_day} versus on or after {mid_day} (UTC), \
+                     which {cat_label} gained the largest share of total {tbl_label}?"
+                ),
+                gold,
+                &tie_sql,
+                &[&naive],
+                single_winner_contract("segment", "string", &format!("{cat_label} with largest share gain")),
+                view.elicited_beat_ids,
+                view.intervention_types,
+            ) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// Shape 4: Point-in-time (`AS OF` event time) SCD-2 join verified against BOTH naive fan-out
+/// AND naive `is_current = TRUE` joins (and composed with any active traps on the child fact).
+fn compile_scd2_pit_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for dim_tbl in &ctx.world.schema.tables {
+        let dim_name = &dim_tbl.name;
+        if !ctx.has_table(dim_name) {
+            continue;
+        }
+        let is_scd2 = dim_tbl.columns.iter().any(|c| c.name == "is_current")
+            && dim_tbl.columns.iter().any(|c| c.name == "entity_key")
+            && dim_tbl.columns.iter().any(|c| c.name == "valid_from")
+            && dim_tbl.columns.iter().any(|c| c.name == "valid_to");
+        if !is_scd2 {
+            continue;
+        }
+        let extra_versions = query_scalar_f64(
+            ctx.sql,
+            ctx.snapshots,
+            &format!("SELECT (COUNT(*) - COUNT(DISTINCT entity_key))::DOUBLE FROM {dim_name}"),
+        )
+        .unwrap_or(0.0);
+        if extra_versions < 1.0 {
+            continue;
+        }
+        let Some(cat_col) = first_category_col(dim_tbl) else { continue };
+        let dim_pk = &dim_tbl.pkey;
+        let dim_label = humanize_table_name(dim_name);
+        let cat_label = humanize_column_name(cat_col);
+
+        for child in &ctx.world.schema.tables {
+            if child.name == *dim_name || is_migrated_old_table(ctx, traps_by_table, &child.name) {
+                continue;
+            }
+            let Some((_, _)) = ctx.live_timed_table(&child.name) else { continue };
+            let Some(fk) = child.foreign_keys.iter().find(|f| f.references == *dim_name) else {
+                continue;
+            };
+            let child_traps = traps_by_table.get(&child.name);
+            if !col_survives_migration(ctx, child_traps, &fk.column) {
+                continue;
+            }
+            let Some(view) = build_cleaned_table_view_tagged(ctx, &child.name, traps_by_table, "_pit")
+            else {
+                continue;
+            };
+
+            let fk_col = &fk.column;
+            let child_label = humanize_table_name(&child.name);
+            let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+            let from_c = &view.from_name;
+            let v_time = &view.time_col;
+
+            let gold = format!(
+                "{prefix}SELECT pit.{cat_col} AS segment, COUNT(*) AS record_count \
+                 FROM {from_c} f \
+                 JOIN {dim_name} ver ON ver.{dim_pk} = f.{fk_col} \
+                 JOIN {dim_name} pit ON pit.entity_key = ver.entity_key \
+                   AND f.{v_time} >= pit.valid_from \
+                   AND (pit.valid_to IS NULL OR f.{v_time} < pit.valid_to) \
+                 WHERE pit.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+            );
+            let naive_fanout = format!(
+                "SELECT d.{cat_col} AS segment, COUNT(*) AS record_count \
+                 FROM {} f \
+                 JOIN {dim_name} ver ON ver.{dim_pk} = f.{fk_col} \
+                 JOIN {dim_name} d ON d.entity_key = ver.entity_key \
+                 WHERE d.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+                child.name
+            );
+            let naive_current = format!(
+                "SELECT cur.{cat_col} AS segment, COUNT(*) AS record_count \
+                 FROM {} f \
+                 JOIN {dim_name} ver ON ver.{dim_pk} = f.{fk_col} \
+                 JOIN {dim_name} cur ON cur.entity_key = ver.entity_key AND cur.is_current = TRUE \
+                 WHERE cur.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+                child.name
+            );
+
+            let beats = view.elicited_beat_ids;
+            let mut ivs = view.intervention_types;
+            if !ivs.iter().any(|k| k == "scd2_point_in_time") {
+                ivs.push("scd2_point_in_time".to_owned());
+            }
+
+            match ctx.try_emit(
+                format!("shape:scd2_pit_segment:{dim_name}:{}:{cat_col}", child.name),
+                format!(
+                    "From {} through {} (UTC), how many {child_label} occurred for each \
+                     {dim_label} {cat_label} as recorded at the time of the event (point-in-time)?",
+                    ctx.start_day, ctx.anchor_day
+                ),
+                gold,
+                &[&naive_fanout, &naive_current],
+                segment_int_contract(&cat_label, "record_count", "total point-in-time records"),
+                beats,
+                ivs,
+            ) {
+                Ok(item) => {
+                    out.push(item);
+                    break;
+                }
+                Err(e) => skipped.push(format!("shape:scd2_pit_segment:{dim_name}:{}: {e}", child.name)),
+            }
+        }
+    }
+    out
+}
+
+fn pick_trapped_numeric_col<'a>(
+    ctx: &IrCtx<'_>,
+    tbl: &'a Table,
+    traps: &'a TableTraps,
+) -> Option<&'a str> {
+    traps
+        .scales
+        .first()
+        .map(|s| s.col.as_str())
+        .filter(|c| col_survives_migration(ctx, Some(traps), c))
+        .or_else(|| {
+            traps
+                .sentinels
+                .first()
+                .map(|s| s.col.as_str())
+                .filter(|c| col_survives_migration(ctx, Some(traps), c))
+        })
+        .or_else(|| pick_numeric_col(tbl).filter(|c| col_survives_migration(ctx, Some(traps), c)))
+}
+
+/// Shape 5: Cohort 30-day repeat-activity retention per parent entity.
+fn compile_cohort_retention_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    let maturity_cutoff = iso_date(ctx.anchor.plus_days(-30.0));
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(fk) = tbl
+            .foreign_keys
+            .iter()
+            .find(|f| ctx.has_table(&f.references) && col_survives_migration(ctx, Some(traps), &f.column))
+        else {
+            continue;
+        };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let fk_col = &fk.column;
+        let tbl_label = humanize_table_name(table);
+        let parent_label = humanize_table_name(&fk.references);
+        let cte_head = join_cte_prefix(&[&view.cte_sql]);
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+
+        let gold = format!(
+            "{cte_head}__first AS (SELECT {fk_col} AS eid, MIN({v_time}) AS first_ts FROM {from_v} \
+             WHERE {fk_col} IS NOT NULL GROUP BY 1), \
+             __ret AS (SELECT CAST(DATE_TRUNC('month', f.first_ts) AS DATE) AS cohort_month, \
+               CASE WHEN EXISTS (SELECT 1 FROM {from_v} e WHERE e.{fk_col} = f.eid \
+                 AND e.{v_time} > f.first_ts AND e.{v_time} <= f.first_ts + INTERVAL '30 days') \
+               THEN 1.0 ELSE 0.0 END AS retained \
+               FROM __first f WHERE f.first_ts < DATE '{maturity_cutoff}') \
+             SELECT cohort_month, ROUND(AVG(retained), 4) AS retention_rate \
+             FROM __ret GROUP BY 1 ORDER BY 1"
+        );
+        let naive = format!(
+            "WITH __first AS (SELECT {fk_col} AS eid, MIN({raw_time}) AS first_ts FROM {table} \
+             WHERE {fk_col} IS NOT NULL GROUP BY 1), \
+             __ret AS (SELECT CAST(DATE_TRUNC('month', f.first_ts) AS DATE) AS cohort_month, \
+               CASE WHEN EXISTS (SELECT 1 FROM {table} e WHERE e.{fk_col} = f.eid \
+                 AND e.{raw_time} > f.first_ts AND e.{raw_time} <= f.first_ts + INTERVAL '30 days') \
+               THEN 1.0 ELSE 0.0 END AS retained \
+               FROM __first f WHERE f.first_ts < DATE '{maturity_cutoff}') \
+             SELECT cohort_month, ROUND(AVG(retained), 4) AS retention_rate \
+             FROM __ret GROUP BY 1 ORDER BY 1"
+        );
+
+        match ctx.try_emit(
+            format!("shape:cohort_retention:{table}:{fk_col}"),
+            format!(
+                "For each UTC calendar month before {maturity_cutoff}, of {parent_label} entities \
+                 whose first {tbl_label} record occurred in that month, what fraction had a \
+                 subsequent {tbl_label} record within 30 days?"
+            ),
+            gold,
+            &[&naive],
+            monthly_float_contract("retention_rate", "30-day repeat-activity retention rate", 1e-2, 1e-3),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:cohort_retention:{table}:{fk_col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 6: Top-5 entity concentration / Pareto share (investigative peak concentration month).
+fn compile_concentration_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(fk) = tbl
+            .foreign_keys
+            .iter()
+            .find(|f| ctx.has_table(&f.references) && col_survives_migration(ctx, Some(traps), &f.column))
+        else {
+            continue;
+        };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let fk_col = &fk.column;
+        let tbl_label = humanize_table_name(table);
+        let parent_label = humanize_table_name(&fk.references);
+        let cte_head = join_cte_prefix(&[&view.cte_sql]);
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+
+        let (agg_expr, where_extra, metric_phrase) =
+            if let Some(col) = pick_trapped_numeric_col(ctx, tbl, traps) {
+                (
+                    format!("SUM({col}::DOUBLE)"),
+                    format!(" AND {col} IS NOT NULL AND {col} > 0"),
+                    format!("total {}", humanize_column_name(col)),
+                )
+            } else {
+                ("COUNT(*)::DOUBLE".to_owned(), String::new(), "total volume".to_owned())
+            };
+
+        let tie_sql = format!(
+            "{cte_head}__e AS (SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, {fk_col} AS eid, \
+             {agg_expr} AS v FROM {from_v} WHERE {fk_col} IS NOT NULL{where_extra} GROUP BY 1, 2), \
+             __r AS (SELECT month, v, ROW_NUMBER() OVER (PARTITION BY month ORDER BY v DESC, eid ASC) AS rn, \
+             SUM(v) OVER (PARTITION BY month) AS tot FROM __e) \
+             SELECT month, SUM(CASE WHEN rn <= 5 THEN v ELSE 0.0 END) / NULLIF(MAX(tot), 0.0) AS top5_share \
+             FROM __r GROUP BY 1 HAVING COUNT(*) >= 10 ORDER BY top5_share DESC, month ASC LIMIT 2"
+        );
+        let gold = format!(
+            "{cte_head}__e AS (SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, {fk_col} AS eid, \
+             {agg_expr} AS v FROM {from_v} WHERE {fk_col} IS NOT NULL{where_extra} GROUP BY 1, 2), \
+             __r AS (SELECT month, v, ROW_NUMBER() OVER (PARTITION BY month ORDER BY v DESC, eid ASC) AS rn, \
+             SUM(v) OVER (PARTITION BY month) AS tot FROM __e) \
+             SELECT month FROM ( \
+               SELECT month, SUM(CASE WHEN rn <= 5 THEN v ELSE 0.0 END) / NULLIF(MAX(tot), 0.0) AS top5_share \
+               FROM __r GROUP BY 1 HAVING COUNT(*) >= 10 \
+             ) ORDER BY top5_share DESC, month ASC LIMIT 1"
+        );
+        let naive = format!(
+            "WITH __e AS (SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, {fk_col} AS eid, \
+             {agg_expr} AS v FROM {table} WHERE {fk_col} IS NOT NULL{where_extra} GROUP BY 1, 2), \
+             __r AS (SELECT month, v, ROW_NUMBER() OVER (PARTITION BY month ORDER BY v DESC, eid ASC) AS rn, \
+             SUM(v) OVER (PARTITION BY month) AS tot FROM __e) \
+             SELECT month FROM ( \
+               SELECT month, SUM(CASE WHEN rn <= 5 THEN v ELSE 0.0 END) / NULLIF(MAX(tot), 0.0) AS top5_share \
+               FROM __r GROUP BY 1 HAVING COUNT(*) >= 10 \
+             ) ORDER BY top5_share DESC, month ASC LIMIT 1"
+        );
+
+        match ctx.try_emit_investigative(
+            format!("shape:top5_concentration:{table}:{fk_col}"),
+            format!(
+                "Among UTC calendar months with at least 10 active {parent_label} entities, which \
+                 month had the highest share of {tbl_label} {metric_phrase} concentrated in the \
+                 top 5 {parent_label} entities?"
+            ),
+            gold,
+            &tie_sql,
+            &[&naive],
+            single_winner_contract("month", "date", "month with highest top-5 entity concentration"),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:top5_concentration:{table}:{fk_col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 7: Monthly threshold breach rate / SLA compliance above a clean baseline P75 threshold.
+fn compile_threshold_breach_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(col) = pick_trapped_numeric_col(ctx, tbl, traps) else { continue };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+        let Some(p75) = query_scalar_f64(
+            ctx.sql,
+            ctx.snapshots,
+            &format!(
+                "{prefix}SELECT PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY {col}::DOUBLE) \
+                 FROM {from_v} WHERE {col} IS NOT NULL"
+            ),
+        ) else {
+            continue;
+        };
+        let threshold = (p75 * 10.0).round() / 10.0;
+        if !threshold.is_finite() || threshold <= 0.0 {
+            continue;
+        }
+        let thresh_str = if (threshold - threshold.round()).abs() < 1e-6 {
+            format!("{threshold:.0}")
+        } else {
+            format!("{threshold:.1}")
+        };
+
+        let tbl_label = humanize_table_name(table);
+        let col_label = humanize_column_name(col);
+        let gold = format!(
+            "{prefix}SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
+             ROUND(AVG(CASE WHEN {col}::DOUBLE > {thresh_str} THEN 1.0 ELSE 0.0 END), 4) AS breach_rate \
+             FROM {from_v} WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+        let naive = format!(
+            "SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, \
+             ROUND(AVG(CASE WHEN {col}::DOUBLE > {thresh_str} THEN 1.0 ELSE 0.0 END), 4) AS breach_rate \
+             FROM {table} WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+
+        match ctx.try_emit(
+            format!("shape:threshold_breach:{table}:{col}"),
+            format!(
+                "What was the monthly share of {tbl_label} records (excluding NULLs) where \
+                 {col_label} exceeded {thresh_str} from {} through {} (UTC)?",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold,
+            &[&naive],
+            monthly_float_contract(
+                "breach_rate",
+                &format!("monthly share of {tbl_label} with {col_label} > {thresh_str}"),
+                1e-2,
+                1e-3,
+            ),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:threshold_breach:{table}:{col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 8: Monthly average inter-event latency (`LAG` per entity) in days.
+fn compile_inter_event_latency_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(fk) = tbl
+            .foreign_keys
+            .iter()
+            .find(|f| ctx.has_table(&f.references) && col_survives_migration(ctx, Some(traps), &f.column))
+        else {
+            continue;
+        };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let fk_col = &fk.column;
+        let tbl_label = humanize_table_name(table);
+        let parent_label = humanize_table_name(&fk.references);
+        let cte_head = join_cte_prefix(&[&view.cte_sql]);
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+
+        let gold = format!(
+            "{cte_head}__g AS (SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
+             EXTRACT(EPOCH FROM ({v_time} - LAG({v_time}) OVER (PARTITION BY {fk_col} ORDER BY {v_time}))) / 86400.0 AS gap_days \
+             FROM {from_v} WHERE {fk_col} IS NOT NULL) \
+             SELECT month, ROUND(AVG(gap_days), 2) AS avg_gap_days \
+             FROM __g WHERE gap_days IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+        let naive = format!(
+            "WITH __g AS (SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, \
+             EXTRACT(EPOCH FROM ({raw_time} - LAG({raw_time}) OVER (PARTITION BY {fk_col} ORDER BY {raw_time}))) / 86400.0 AS gap_days \
+             FROM {table} WHERE {fk_col} IS NOT NULL) \
+             SELECT month, ROUND(AVG(gap_days), 2) AS avg_gap_days \
+             FROM __g WHERE gap_days IS NOT NULL GROUP BY 1 ORDER BY 1"
+        );
+
+        match ctx.try_emit(
+            format!("shape:inter_event_latency:{table}:{fk_col}"),
+            format!(
+                "For each UTC calendar month from {} through {}, what was the average number of \
+                 days between consecutive {tbl_label} records for the same {parent_label} (grouped \
+                 by the later record's month)?",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold,
+            &[&naive],
+            monthly_float_contract("avg_gap_days", "average days between consecutive events", 2e-2, 5e-2),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:inter_event_latency:{table}:{fk_col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 9: Trailing 3-month baseline anomaly (investigative month with largest positive gap
+/// above the trailing 3-month average).
+fn compile_trailing_anomaly_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(col) = pick_trapped_numeric_col(ctx, tbl, traps) else { continue };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let tbl_label = humanize_table_name(table);
+        let col_label = humanize_column_name(col);
+        let cte_head = join_cte_prefix(&[&view.cte_sql]);
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+
+        let tie_sql = format!(
+            "{cte_head}__m AS (SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
+             AVG({col}::DOUBLE) AS v FROM {from_v} WHERE {col} IS NOT NULL GROUP BY 1), \
+             __w AS (SELECT month, v - AVG(v) OVER (ORDER BY month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS gap, \
+             COUNT(v) OVER (ORDER BY month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prev_n FROM __m) \
+             SELECT month, gap FROM __w WHERE prev_n = 3 ORDER BY gap DESC, month ASC LIMIT 2"
+        );
+        let gold = format!(
+            "{cte_head}__m AS (SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
+             AVG({col}::DOUBLE) AS v FROM {from_v} WHERE {col} IS NOT NULL GROUP BY 1), \
+             __w AS (SELECT month, v - AVG(v) OVER (ORDER BY month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS gap, \
+             COUNT(v) OVER (ORDER BY month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prev_n FROM __m) \
+             SELECT month FROM __w WHERE prev_n = 3 ORDER BY gap DESC, month ASC LIMIT 1"
+        );
+        let naive = format!(
+            "WITH __m AS (SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, \
+             AVG({col}::DOUBLE) AS v FROM {table} WHERE {col} IS NOT NULL GROUP BY 1), \
+             __w AS (SELECT month, v - AVG(v) OVER (ORDER BY month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS gap, \
+             COUNT(v) OVER (ORDER BY month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS prev_n FROM __m) \
+             SELECT month FROM __w WHERE prev_n = 3 ORDER BY gap DESC, month ASC LIMIT 1"
+        );
+
+        match ctx.try_emit_investigative(
+            format!("shape:trailing_3m_anomaly:{table}:{col}"),
+            format!(
+                "Among UTC calendar months with at least 3 preceding months, which month had the \
+                 largest positive gap between its average {col_label} for {tbl_label} and the \
+                 trailing 3-month average?"
+            ),
+            gold,
+            &tie_sql,
+            &[&naive],
+            single_winner_contract("month", "date", "month with largest gap above trailing 3-month avg"),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:trailing_3m_anomaly:{table}:{col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 10: Multi-hop star-schema grandparent attribution (`fact -> mid_dim -> grand_dim`).
+fn compile_grandparent_rollup_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, _)) = ctx.live_timed_table(table) else { continue };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        // Look for a 2-hop chain `tbl -> mid -> grand` where `grand` is not directly referenced by `tbl`.
+        let chain = tbl.foreign_keys.iter().find_map(|fk1| {
+            if !col_survives_migration(ctx, Some(traps), &fk1.column) || !ctx.has_table(&fk1.references) {
+                return None;
+            }
+            let mid = ctx.find_table(&fk1.references)?;
+            mid.foreign_keys.iter().find_map(|fk2| {
+                if fk2.references == *table
+                    || fk2.references == mid.name
+                    || !ctx.has_table(&fk2.references)
+                {
+                    return None;
+                }
+                let grand = ctx.find_table(&fk2.references)?;
+                let cat_col = first_category_col(grand)?;
+                Some((fk1.column.as_str(), mid, fk2.column.as_str(), grand, cat_col))
+            })
+        });
+        let Some((fk1_col, mid, fk2_col, grand, cat_col)) = chain else { continue };
+
+        let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+        let from_v = &view.from_name;
+        let tbl_label = humanize_table_name(table);
+        let grand_label = humanize_table_name(&grand.name);
+        let cat_label = humanize_column_name(cat_col);
+
+        let gold = format!(
+            "{prefix}SELECT g.{cat_col} AS segment, COUNT(*) AS record_count \
+             FROM {from_v} f \
+             JOIN {} m ON m.{} = f.{fk1_col} \
+             JOIN {} g ON g.{} = m.{fk2_col} \
+             WHERE g.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+            mid.name, mid.pkey, grand.name, grand.pkey
+        );
+        let naive = format!(
+            "SELECT g.{cat_col} AS segment, COUNT(*) AS record_count \
+             FROM {table} f \
+             JOIN {} m ON m.{} = f.{fk1_col} \
+             JOIN {} g ON g.{} = m.{fk2_col} \
+             WHERE g.{cat_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+            mid.name, mid.pkey, grand.name, grand.pkey
+        );
+
+        match ctx.try_emit(
+            format!("shape:grandparent_rollup:{table}:{}:{cat_col}", grand.name),
+            format!(
+                "From {} through {} (UTC), how many {tbl_label} occurred for each {grand_label} \
+                 {cat_label}?",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold,
+            &[&naive],
+            segment_int_contract(&cat_label, "record_count", "total grandparent-attributed records"),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:grandparent_rollup:{table}:{}: {e}", grand.name)),
+        }
+    }
+    out
+}
+
+/// Shape 11: First-touch attribution (average lifetime numeric total per entity grouped by
+/// each entity's first-ever category).
+fn compile_first_touch_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(fk) = tbl
+            .foreign_keys
+            .iter()
+            .find(|f| ctx.has_table(&f.references) && col_survives_migration(ctx, Some(traps), &f.column))
+        else {
+            continue;
+        };
+        let Some(cat_col) = traps
+            .cat_renames
+            .first()
+            .map(|c| c.col.as_str())
+            .filter(|c| col_survives_migration(ctx, Some(traps), c))
+            .or_else(|| first_category_col(tbl).filter(|c| col_survives_migration(ctx, Some(traps), c)))
+        else {
+            continue;
+        };
+        let Some(num_col) = pick_trapped_numeric_col(ctx, tbl, traps) else { continue };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let fk_col = &fk.column;
+        let tbl_label = humanize_table_name(table);
+        let parent_label = humanize_table_name(&fk.references);
+        let cat_label = humanize_column_name(cat_col);
+        let col_label = humanize_column_name(num_col);
+        let cte_head = join_cte_prefix(&[&view.cte_sql]);
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+
+        let gold = format!(
+            "{cte_head}__ft AS (SELECT {fk_col} AS eid, ARG_MIN({cat_col}, {v_time}) AS first_cat, \
+             SUM({num_col}::DOUBLE) AS ltv FROM {from_v} \
+             WHERE {fk_col} IS NOT NULL AND {cat_col} IS NOT NULL AND {num_col} IS NOT NULL GROUP BY 1) \
+             SELECT first_cat AS segment, ROUND(AVG(ltv), 2) AS avg_value \
+             FROM __ft GROUP BY 1 ORDER BY 1"
+        );
+        let naive = format!(
+            "WITH __ft AS (SELECT {fk_col} AS eid, ARG_MIN({cat_col}, {raw_time}) AS first_cat, \
+             SUM({num_col}::DOUBLE) AS ltv FROM {table} \
+             WHERE {fk_col} IS NOT NULL AND {cat_col} IS NOT NULL AND {num_col} IS NOT NULL GROUP BY 1) \
+             SELECT first_cat AS segment, ROUND(AVG(ltv), 2) AS avg_value \
+             FROM __ft GROUP BY 1 ORDER BY 1"
+        );
+
+        let contract = OutputContract {
+            grain: format!("one row per first-touch {cat_label}"),
+            columns: vec![
+                col_spec("segment", "string", &format!("first-touch {cat_label}")),
+                col_spec("avg_value", "float", &format!("average lifetime {col_label} per {parent_label}")),
+            ],
+            ordered: true,
+            order_by_roles: vec!["segment".to_owned()],
+            rtol: 2e-2,
+            atol: 5e-2,
+            allow_percent_scale: false,
+        };
+        match ctx.try_emit(
+            format!("shape:first_touch:{table}:{cat_col}:{num_col}"),
+            format!(
+                "Grouping each {parent_label} by the {cat_label} of its earliest {tbl_label} \
+                 record, what was the average cumulative {col_label} per {parent_label} from {} \
+                 through {} (UTC)?",
+                ctx.start_day, ctx.anchor_day
+            ),
+            gold,
+            &[&naive],
+            contract,
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:first_touch:{table}:{cat_col}:{num_col}: {e}")),
+        }
+    }
+    out
+}
+
+/// Shape 12: Mean-to-median skew ratio (ultra-sensitive to unit-scaling and sentinel outliers).
+fn compile_skew_ratio_shapes(
+    ctx: &IrCtx<'_>,
+    traps_by_table: &BTreeMap<String, TableTraps>,
+    skipped: &mut Vec<String>,
+) -> Vec<(String, AnalyticalTaskProposal)> {
+    let mut out = Vec::new();
+    for (table, traps) in traps_by_table {
+        if traps.distinct_trap_count() == 0 || is_migrated_old_table(ctx, traps_by_table, table) {
+            continue;
+        }
+        let Some((tbl, raw_time)) = ctx.live_timed_table(table) else { continue };
+        let Some(col) = pick_trapped_numeric_col(ctx, tbl, traps) else { continue };
+        let Some(view) = build_cleaned_table_view(ctx, table, traps_by_table) else { continue };
+        if view.intervention_types.is_empty() {
+            continue;
+        }
+
+        let tbl_label = humanize_table_name(table);
+        let col_label = humanize_column_name(col);
+        let prefix = if view.cte_sql.is_empty() { String::new() } else { format!("{} ", view.cte_sql) };
+        let from_v = &view.from_name;
+        let v_time = &view.time_col;
+
+        let tie_sql = format!(
+            "{prefix}SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
+             AVG({col}::DOUBLE) / NULLIF(MEDIAN({col}::DOUBLE), 0.0) AS skew_ratio \
+             FROM {from_v} WHERE {col} IS NOT NULL GROUP BY 1 \
+             HAVING MEDIAN({col}::DOUBLE) > 0 ORDER BY skew_ratio DESC, month ASC LIMIT 2"
+        );
+        let gold = format!(
+            "{prefix}SELECT month FROM ( \
+               SELECT CAST(DATE_TRUNC('month', {v_time}) AS DATE) AS month, \
+               AVG({col}::DOUBLE) / NULLIF(MEDIAN({col}::DOUBLE), 0.0) AS skew_ratio \
+               FROM {from_v} WHERE {col} IS NOT NULL GROUP BY 1 \
+               HAVING MEDIAN({col}::DOUBLE) > 0 \
+             ) ORDER BY skew_ratio DESC, month ASC LIMIT 1"
+        );
+        let naive = format!(
+            "SELECT month FROM ( \
+               SELECT CAST(DATE_TRUNC('month', {raw_time}) AS DATE) AS month, \
+               AVG({col}::DOUBLE) / NULLIF(MEDIAN({col}::DOUBLE), 0.0) AS skew_ratio \
+               FROM {table} WHERE {col} IS NOT NULL GROUP BY 1 \
+               HAVING MEDIAN({col}::DOUBLE) > 0 \
+             ) ORDER BY skew_ratio DESC, month ASC LIMIT 1"
+        );
+
+        match ctx.try_emit_investigative(
+            format!("shape:skew_ratio:{table}:{col}"),
+            format!(
+                "Which UTC calendar month had the largest ratio of mean to median {col_label} for \
+                 {tbl_label}?"
+            ),
+            gold,
+            &tie_sql,
+            &[&naive],
+            single_winner_contract("month", "date", "month with largest mean-to-median ratio"),
+            view.elicited_beat_ids,
+            view.intervention_types,
+        ) {
+            Ok(item) => out.push(item),
+            Err(e) => skipped.push(format!("shape:skew_ratio:{table}:{col}: {e}")),
         }
     }
     out
@@ -2530,8 +4224,7 @@ fn compile_inactive_parent_family(
     match ctx.try_emit(
         format!("inactive_parent:{child_table}:{fk_column}"),
         format!(
-            "What is the monthly count of {child_label} records belonging to active {parent_label}, \
-             ordered by UTC calendar month?"
+            "What is the monthly count of {child_label} records belonging to active {parent_label} (UTC)?"
         ),
         gold,
         &[&naive],
@@ -2658,13 +4351,16 @@ fn compile_world_regime_shift_family(
          AND COUNT(CASE WHEN t.{time_col} >= DATE '{cutover}' THEN 1 END) >= 5 \
          ORDER BY shift DESC NULLS LAST LIMIT 1)"
     );
-    // Naive mistake: picks the segment with highest overall average across the entire horizon.
+    // Obvious SQL: exact same before/after shift query run against the raw, uncleaned table.
+    // Only passes `naive_fails_trap` when a real warehouse/schema trap alters the winner.
     let naive = format!(
         "SELECT segment FROM (\
-         SELECT {seg_expr} AS segment, AVG(t.{num_col}::DOUBLE) AS overall_avg \
+         SELECT {seg_expr} AS segment, ({diff_expr}) AS shift \
          FROM {table} t{join_sql} \
          WHERE {seg_expr} IS NOT NULL AND t.{num_col} IS NOT NULL \
-         GROUP BY 1 ORDER BY overall_avg DESC NULLS LAST LIMIT 1)"
+         GROUP BY 1 HAVING COUNT(CASE WHEN t.{time_col} < DATE '{cutover}' THEN 1 END) >= 5 \
+         AND COUNT(CASE WHEN t.{time_col} >= DATE '{cutover}' THEN 1 END) >= 5 \
+         ORDER BY shift DESC NULLS LAST LIMIT 1)"
     );
 
     let mut beat_ids = view.elicited_beat_ids;
@@ -2734,10 +4430,14 @@ fn compile_world_rate_surge_family(
          SELECT month, n - LAG(n) OVER (ORDER BY month) AS mom_delta FROM monthly) \
          SELECT month FROM deltas WHERE mom_delta IS NOT NULL ORDER BY mom_delta DESC LIMIT 1"
     );
-    // Naive mistake: picks the month with highest absolute volume instead of largest MoM jump.
+    // Obvious SQL: exact same MoM delta query run against the raw, uncleaned table.
     let naive = format!(
-        "SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month \
-         FROM {table} GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1"
+        "WITH monthly AS (\
+         SELECT CAST(DATE_TRUNC('month', {time_col}) AS DATE) AS month, COUNT(*)::DOUBLE AS n \
+         FROM {table} GROUP BY 1), \
+         deltas AS (\
+         SELECT month, n - LAG(n) OVER (ORDER BY month) AS mom_delta FROM monthly) \
+         SELECT month FROM deltas WHERE mom_delta IS NOT NULL ORDER BY mom_delta DESC LIMIT 1"
     );
 
     let mut beat_ids = view.elicited_beat_ids;
@@ -2786,7 +4486,10 @@ fn compile_world_macro_factor_family(
         .tables
         .iter()
         .filter_map(|t| ctx.live_timed_table(&t.name))
-        .find(|(t, _)| !t.foreign_keys.is_empty() && pick_numeric_col(t).is_some())
+        .filter(|(t, _)| !t.foreign_keys.is_empty() && pick_numeric_col(t).is_some())
+        .max_by_key(|(t, _)| {
+            traps_by_table.get(&t.name).map_or(0, TableTraps::distinct_trap_count)
+        })
     else {
         return out;
     };
@@ -2804,7 +4507,33 @@ fn compile_world_macro_factor_family(
     }
 
     let Some(view) = build_cleaned_table_view(ctx, &tbl.name, traps_by_table) else { return out };
-    let Some(num_col) = pick_numeric_col(tbl) else { return out };
+    let traps = traps_by_table.get(&tbl.name);
+    let col_in_view = |c: &str| match traps.and_then(|tr| tr.migration.as_ref()) {
+        Some(mig) => {
+            ctx.find_table(&mig.from_table).is_some_and(|t| t.columns.iter().any(|tc| tc.name == c))
+                && ctx.find_table(&mig.to_table).is_some_and(|t| t.columns.iter().any(|tc| tc.name == c))
+        }
+        None => true,
+    };
+    let Some(num_col) = traps
+        .and_then(|tr| tr.scales.first().map(|s| s.col.as_str()))
+        .filter(|c| col_in_view(c))
+        .or_else(|| {
+            traps.and_then(|tr| tr.sentinels.first().map(|s| s.col.as_str())).filter(|c| col_in_view(c))
+        })
+        .or_else(|| {
+            tbl.columns
+                .iter()
+                .find(|c| {
+                    matches!(c.dtype, ColumnType::Float | ColumnType::Int)
+                        && !tbl.is_structural_or_key(&c.name)
+                        && col_in_view(&c.name)
+                })
+                .map(|c| c.name.as_str())
+        })
+    else {
+        return out;
+    };
     let cutover = iso_date(ctx.world.start().plus_days(beat.day));
     let tbl_label = humanize_table_name(&tbl.name);
     let col_label = humanize_column_name(num_col);
@@ -2817,10 +4546,11 @@ fn compile_world_macro_factor_family(
          ROUND(AVG({num_col}::DOUBLE), 2) AS avg_value \
          FROM {from_t} WHERE {num_col} IS NOT NULL GROUP BY 1 ORDER BY 1"
     );
+    // Obvious SQL: exact same before/after AVG query run against the raw, uncleaned table.
     let naive = format!(
         "SELECT CASE WHEN {time_col} < DATE '{cutover}' THEN 'before' ELSE 'after' END AS period, \
-         ROUND((SELECT AVG({num_col}::DOUBLE) FROM {0} WHERE {num_col} IS NOT NULL), 2) AS avg_value \
-         FROM {0} WHERE {num_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
+         ROUND(AVG({num_col}::DOUBLE), 2) AS avg_value \
+         FROM {} WHERE {num_col} IS NOT NULL GROUP BY 1 ORDER BY 1",
         tbl.name
     );
 
@@ -2904,10 +4634,12 @@ fn compile_world_cohort_burst_family(
          GROUP BY 1 ORDER BY COUNT(*) DESC, entity_id ASC LIMIT 1",
         fk.column
     );
-    // Naive mistake: ranks across the entire table horizon instead of the burst window.
+    // Obvious SQL: exact same windowed top-entity query run against the raw, uncleaned table.
     let naive = format!(
         "SELECT CAST({0} AS VARCHAR) AS entity_id \
-         FROM {table} WHERE {0} IS NOT NULL \
+         FROM {table} \
+         WHERE {time_col} >= TIMESTAMP '{start_iso}' AND {time_col} < TIMESTAMP '{end_iso}' \
+         AND {0} IS NOT NULL \
          GROUP BY 1 ORDER BY COUNT(*) DESC, entity_id ASC LIMIT 1",
         fk.column
     );
@@ -2993,12 +4725,10 @@ fn compile_world_edge_shift_family(
          WHERE {src_expr} IS NOT NULL AND t.{tgt_col} IS NOT NULL \
          GROUP BY 1 ORDER BY 1"
     );
-    let join_sql2 = join_sql.replace("= t.", "= t2.");
-    let src_expr2 = src_expr.replace("t.", "t2.");
+    // Obvious SQL: exact same before/after CORR query run against the raw, uncleaned table.
     let naive = format!(
         "SELECT CASE WHEN t.{time_col} < DATE '{cutover}' THEN 'before' ELSE 'after' END AS period, \
-         ROUND((SELECT CORR({src_expr2}, t2.{tgt_col}::DOUBLE) FROM {table} t2{join_sql2} \
-         WHERE {src_expr2} IS NOT NULL AND t2.{tgt_col} IS NOT NULL), 3) AS correlation \
+         ROUND(CORR({src_expr}, t.{tgt_col}::DOUBLE), 3) AS correlation \
          FROM {table} t{join_sql} \
          WHERE {src_expr} IS NOT NULL AND t.{tgt_col} IS NOT NULL \
          GROUP BY 1 ORDER BY 1"
@@ -3092,10 +4822,14 @@ fn compile_world_causal_cascade_family(
          ) THEN 1.0 ELSE 0.0 END), 4) AS followup_rate \
          FROM {from_src} src GROUP BY 1 ORDER BY 1"
     );
+    // Obvious SQL: exact same windowed EXISTS query run against the raw, uncleaned source table.
     let naive = format!(
         "SELECT CAST(DATE_TRUNC('month', src.{src_time}) AS DATE) AS month, \
          ROUND(AVG(CASE WHEN EXISTS (\
-           SELECT 1 FROM {target_table} tgt WHERE {link_expr}\
+           SELECT 1 FROM {target_table} tgt \
+           WHERE {link_expr} \
+           AND tgt.{tgt_time} >= src.{src_time} \
+           AND tgt.{tgt_time} <= src.{src_time} + INTERVAL '{window_days} days'\
          ) THEN 1.0 ELSE 0.0 END), 4) AS followup_rate \
          FROM {source_table} src GROUP BY 1 ORDER BY 1"
     );

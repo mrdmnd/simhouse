@@ -46,6 +46,8 @@ impl ToolChatModel for PanelStubModel {
         };
         Ok(ToolChatResponse {
             content: None,
+            reasoning: None,
+            reasoning_tokens: None,
             tool_calls: vec![ToolCall {
                 id: "sub_1".to_owned(),
                 name: "submit_sql".to_owned(),
@@ -82,6 +84,7 @@ fn multi_model_panel_classifies_too_easy_calibrated_and_unsolved() {
         snapshot_ids: vec!["snap_01".to_owned(), "snap_02".to_owned(), "snap_03".to_owned()],
         anchor,
         question: format!("Analytical task [{tag}]: count rows by segment."),
+        canonical_question: None,
         output_contract: contract.clone(),
         gold_sql: "SELECT segment, COUNT(*) AS cnt FROM main.t GROUP BY 1".to_owned(),
         gold_row_count: 2,
@@ -162,6 +165,7 @@ fn panel_calibration_excludes_llm_errors_from_denominator() {
         snapshot_ids: vec!["snap_01".to_owned(), "snap_02".to_owned(), "snap_03".to_owned()],
         anchor,
         question: "TAG_SOLVE: count rows by segment.".to_owned(),
+        canonical_question: None,
         output_contract: OutputContract {
             grain: "one row per segment".to_owned(),
             columns: vec![
@@ -222,6 +226,7 @@ fn solvability_audit_passes_reproducible_and_rejects_ambiguous_tasks() {
         snapshot_ids: vec!["snap_01".to_owned(), "snap_02".to_owned(), "snap_03".to_owned()],
         anchor,
         question: question.to_owned(),
+        canonical_question: None,
         output_contract: OutputContract {
             grain: "one row per segment".to_owned(),
             columns: vec![
@@ -280,6 +285,7 @@ fn segment_count_task(anchor: simhouse::time::Ts) -> AnalyticalTaskProposal {
         snapshot_ids: vec!["snap_01".to_owned()],
         anchor,
         question: "Count rows by segment.".to_owned(),
+        canonical_question: None,
         output_contract: OutputContract {
             grain: "one row per segment".to_owned(),
             columns: vec![column("segment", "string"), column("cnt", "int")],
@@ -313,9 +319,16 @@ fn traced_solver_reports_prompt_turns_and_tool_results_in_order() {
     let chat = ScriptedChat::new(vec![
         ToolChatResponse {
             content: Some("Checking the table first.".to_owned()),
+            reasoning: Some("Inspect main.t before submitting.".to_owned()),
+            reasoning_tokens: Some(42),
             tool_calls: vec![call("c1", "sql")],
         },
-        ToolChatResponse { content: None, tool_calls: vec![call("c2", "submit_sql")] },
+        ToolChatResponse {
+            content: None,
+            reasoning: None,
+            reasoning_tokens: None,
+            tool_calls: vec![call("c2", "submit_sql")],
+        },
     ]);
 
     let events = RefCell::new(Vec::<TraceEvent>::new());
@@ -340,9 +353,16 @@ fn traced_solver_reports_prompt_turns_and_tool_results_in_order() {
     let events = events.into_inner();
     let [
         TraceEvent::Prompt { tools, user, .. },
-        TraceEvent::Assistant { turn: 1, content: Some(text), tool_calls: first_calls, .. },
+        TraceEvent::Assistant {
+            turn: 1,
+            content: Some(text),
+            reasoning: Some(cot),
+            reasoning_tokens: Some(42),
+            tool_calls: first_calls,
+            ..
+        },
         TraceEvent::ToolResult { turn: 1, name: first_name, status: ToolStatus::Ok, content: table, .. },
-        TraceEvent::Assistant { turn: 2, tool_calls: second_calls, .. },
+        TraceEvent::Assistant { turn: 2, reasoning: None, tool_calls: second_calls, .. },
         TraceEvent::ToolResult { turn: 2, name: second_name, status: ToolStatus::Submitted, .. },
     ] = events.as_slice()
     else {
@@ -351,6 +371,7 @@ fn traced_solver_reports_prompt_turns_and_tool_results_in_order() {
     assert_eq!(tools, &["sql", "submit_sql"]);
     assert!(user.contains("Count rows by segment."));
     assert_eq!(text, "Checking the table first.");
+    assert_eq!(cot, "Inspect main.t before submitting.");
     assert_eq!((first_calls.len(), second_calls.len()), (1, 1));
     assert_eq!((first_name.as_str(), second_name.as_str()), ("sql", "submit_sql"));
     assert!(table.contains("enterprise"), "{table}");

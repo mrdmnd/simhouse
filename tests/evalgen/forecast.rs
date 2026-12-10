@@ -28,6 +28,8 @@ fn forecast_proposer_explores_recovers_from_validation_error_and_submits() {
         // Turn 1: explore via SQL.
         ToolChatResponse {
             content: None,
+            reasoning: None,
+            reasoning_tokens: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
                 name: "sql".to_owned(),
@@ -37,6 +39,8 @@ fn forecast_proposer_explores_recovers_from_validation_error_and_submits() {
         // Turn 2: submit with `scheduled_status` (forbidden anchor-time feature) to test feedback.
         ToolChatResponse {
             content: None,
+            reasoning: None,
+            reasoning_tokens: None,
             tool_calls: vec![ToolCall {
                 id: "call_2".to_owned(),
                 name: "submit_tasks".to_owned(),
@@ -63,6 +67,8 @@ fn forecast_proposer_explores_recovers_from_validation_error_and_submits() {
         // Turn 3: fixed anchor-parameterized SQL template.
         ToolChatResponse {
             content: None,
+            reasoning: None,
+            reasoning_tokens: None,
             tool_calls: vec![ToolCall {
                 id: "call_3".to_owned(),
                 name: "submit_tasks".to_owned(),
@@ -151,11 +157,15 @@ fn forecast_rejects_template_already_solved_by_last_value_persistence() {
         // Turn 1: solved by persistence (mock reports zero persistence error) -> rejected.
         ToolChatResponse {
             content: None,
+            reasoning: None,
+            reasoning_tokens: None,
             tool_calls: vec![submit("persistence-solves-it", template("EASY_BASELINE"))],
         },
         // Turn 2: not solved by persistence -> accepted.
         ToolChatResponse {
             content: None,
+            reasoning: None,
+            reasoning_tokens: None,
             tool_calls: vec![submit("entity-activity-14d", template("HARD_BASELINE"))],
         },
     ]);

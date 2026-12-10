@@ -27,8 +27,17 @@ pub enum ToolStatus {
 pub enum TraceEvent {
     /// The initial system and user prompts and the names of the tools exposed to the model.
     Prompt { system: String, user: String, tools: Vec<String> },
-    /// One assistant reply: free text and/or tool calls.
-    Assistant { turn: usize, content: Option<String>, tool_calls: Vec<ToolCall>, elapsed_ms: u64 },
+    /// One assistant reply: free text, optional chain-of-thought reasoning, and/or tool calls.
+    Assistant {
+        turn: usize,
+        content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
+        tool_calls: Vec<ToolCall>,
+        elapsed_ms: u64,
+    },
     /// The result of executing one tool call.
     ToolResult {
         turn: usize,

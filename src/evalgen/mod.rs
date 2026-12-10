@@ -23,6 +23,7 @@ pub use analytical::audit::{
 };
 pub use analytical::compiler::{IrTaskGenConfig, IrTaskGenOutcome, compile_ir_analytical_tasks};
 pub use analytical::grade::{CompareResult, compare_dataframes};
+pub use analytical::humanize::{HumanizeConfig, humanize_analytical_batch, humanize_analytical_task};
 pub use analytical::solve::{
     AnalyticalSolverConfig, DEFAULT_PANEL_MODELS, DifficultyBand, DifficultyBucket, ModelDifficultySummary,
     PANEL_MODELS_ENV, PanelCalibrationConfig, PanelCalibrationOutcome, SolverRolloutResult,
